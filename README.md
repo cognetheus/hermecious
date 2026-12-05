@@ -66,3 +66,11 @@ See [ADR-001](docs/adr/ADR-001-modular-monolith-and-stack.md). Hermecious is a m
 ## Contributing
 
 Read [`AGENTS.md`](AGENTS.md) first. Work proceeds one blueprint subphase at a time, and each subphase records its evidence in the ledger.
+
+## Author
+
+Built and maintained by **Hassan Ali** ([Cognetheus](https://github.com/cognetheus)), Lead AI & Full Stack Engineer in Lahore, Pakistan.
+
+- Website: [cognetheus.dev](https://cognetheus.dev)
+- More of my AI agent and LLM work: [AI agent development](https://cognetheus.dev/expertise/ai-agent-development)
+- LinkedIn: [linkedin.com/in/cognetheus](https://linkedin.com/in/cognetheus)
