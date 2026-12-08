@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"discovery: refused by source policy: {exc.reason}", file=sys.stderr)
             return 1
     else:
-        adapter = FixtureLahoreSchoolsAdapter()
+        adapter = FixtureLahoreSchoolsAdapter(as_of=SystemClock().now())
     factory = make_session_factory(make_engine(str(settings.database_url)))
     with factory() as db:
         owner = db.scalar(

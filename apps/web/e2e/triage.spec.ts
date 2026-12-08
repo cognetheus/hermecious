@@ -40,7 +40,7 @@ test("QUALIFY-10 owner publishes an evidenced offer (P1.3)", async ({ page }) =>
   await login(page, "owner");
   const created = await call(page, "POST", "/api/v1/offers", { code: OFFER, audience: "Independent schools in Lahore" });
   expect(created.status).toBe(201);
-  const evidence = { ref: "internal-demo:admissions-e2e", type: "internal-demo", recorded_at: "2026-10-01T00:00:00+00:00", description: "Internal demo" };
+  const evidence = { ref: "internal-demo:admissions-e2e", type: "internal-demo", recorded_at: new Date(Date.now() - 7 * 86_400_000).toISOString() /* relative: evidence ages out after 365 days */, description: "Internal demo" };
   const claim = (code: string) => ({
     capability_code: code, summary: `${code} module`, readiness: "available", approved_for_sales: true,
     evidence_refs: [evidence.ref], approval_note: "Owner reviewed the internal demo",

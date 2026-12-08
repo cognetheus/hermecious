@@ -120,10 +120,10 @@ def available_sources(settings: Settings, now: datetime) -> list[SourceOption]:
     return [o for o in _options(settings) if source_refusal(o, settings.environment, now) is None]
 
 
-def build_adapter(provider: str, settings: Settings) -> SourceAdapter:
+def build_adapter(provider: str, settings: Settings, now: datetime) -> SourceAdapter:
     """The only place a worker turns a provider id into an adapter (tests replace this hook)."""
     if provider == registry.FIXTURE_PROVIDER:
-        return FixtureLahoreSchoolsAdapter()
+        return FixtureLahoreSchoolsAdapter(as_of=now)
     if provider == osm.PROVIDER:
         return osm.adapter_from_settings(settings)
     raise registry.SourcePolicyError("provider_disabled")
@@ -321,7 +321,7 @@ def _execute(db: Session, ctx: job_registry.JobContext, run_id: uuid.UUID) -> di
     if run.provider == seed_import.PROVIDER:
         return _execute_seed_review(db, ctx, run_id, actor, clock)
     try:
-        adapter = build_adapter(run.provider, settings)
+        adapter = build_adapter(run.provider, settings, ctx.now)
         report = run_discovery(
             db, actor=actor, clock=clock, environment=environment, adapter=adapter, query=query,
             budget=DiscoveryBudget(max_candidates=min(int(budget["max_candidates"]), 30),

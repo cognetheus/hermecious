@@ -45,7 +45,7 @@ export E2E_PASSWORD
 export E2E_BASE_URL="http://localhost:$web_port"
 compose() { docker compose --env-file "$work/e2e.env" -p "$project" "$@"; }
 
-# shellcheck disable=SC2329  # invoked via the EXIT trap below
+# shellcheck disable=SC2317,SC2329  # invoked via the EXIT trap below (0.9 reports SC2317, 0.10+ SC2329)
 cleanup() {
   compose down -v --remove-orphans >/dev/null 2>&1
   # Drop the images this run built (named "<project>-<service>"), so disposable runs do not pile up.

@@ -194,7 +194,7 @@ def osm_app(
 
     def make(*responses: bytes | Exception) -> FastAPI:
         http = FakeHttp(*responses)
-        monkeypatch.setattr(runs, "build_adapter", lambda provider, settings: osm.OsmOverpassAdapter(
+        monkeypatch.setattr(runs, "build_adapter", lambda provider, settings, now: osm.OsmOverpassAdapter(
             osm.descriptor_from_settings(settings), endpoint=settings.osm_endpoint, bbox=BBOX, http=http,
             now=clock.now))  # fmt: skip
         if not made:

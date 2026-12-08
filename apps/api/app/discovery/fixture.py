@@ -8,6 +8,7 @@ duplicated pages, malformed records, bulk results) without any I/O.
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,9 @@ from app.discovery.contracts import AdapterRateLimited, AdapterTimeout, SourceDe
 from app.discovery.registry import DESCRIPTORS, FIXTURE_PROVIDER, FIXTURE_RIGHTS_POLICY
 
 DATASET = Path(__file__).with_name("fixtures") / "lahore_schools_v1.json"
+# The instant the dataset's timestamps are authored against (the test suite's fixed clock): on that day the
+# listings are 3 days old, inside the 30-day retention window, and `anarkali-academy` has already expired.
+DATASET_AS_OF = datetime(2026, 10, 23, 7, 0, tzinfo=UTC)
 
 
 @cache
@@ -37,12 +41,34 @@ class FixtureFaults:
     on_call: Callable[[], None] = field(default=lambda: None)  # e.g. advance a fake clock
 
 
+def _rebased(value: Any, shift: timedelta) -> Any:
+    """Move one ISO timestamp by `shift`, keeping its form (a `Z` stays a `Z`, a naive value stays naive)."""
+    if not shift or not isinstance(value, str):
+        return value
+    try:
+        moved = datetime.fromisoformat(value.replace("Z", "+00:00")) + shift
+    except ValueError:
+        return value  # malformed on purpose: left for validation to refuse
+    text = moved.isoformat()
+    return text.replace("+00:00", "Z") if value.endswith("Z") else text
+
+
 class FixtureLahoreSchoolsAdapter:
-    def __init__(self, descriptor: SourceDescriptor | None = None, faults: FixtureFaults | None = None) -> None:
+    def __init__(
+        self,
+        descriptor: SourceDescriptor | None = None,
+        faults: FixtureFaults | None = None,
+        *,
+        as_of: datetime | None = None,
+    ) -> None:
         self._descriptor = descriptor or DESCRIPTORS[FIXTURE_PROVIDER]
         self.faults = faults or FixtureFaults()
         self.search_calls = 0
         self.fetch_calls = 0
+        # A worker on the wall clock passes `as_of` so the synthetic listings keep the age they have at
+        # DATASET_AS_OF instead of expiring once real time passes the authored dates. Whole days only, never
+        # backwards: frozen test clocks on DATASET_AS_OF's day see the authored values unchanged.
+        self._shift = timedelta(days=max(0, (as_of - DATASET_AS_OF).days)) if as_of is not None else timedelta(0)
 
     @property
     def descriptor(self) -> SourceDescriptor:
@@ -86,6 +112,11 @@ class FixtureLahoreSchoolsAdapter:
                     "source_url": "https://school.fixture.example/x#frag",
                 },
             ]
+        if self._shift:
+            for record in records:
+                for name in ("observed_at", "expires_at"):
+                    if name in record:
+                        record[name] = _rebased(record[name], self._shift)
         return records
 
     @staticmethod
