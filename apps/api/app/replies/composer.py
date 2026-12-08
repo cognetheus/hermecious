@@ -22,10 +22,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from app.replies.knowledge import UNIT_LABEL, Knowledge
+from app.replies.knowledge import UNIT_LABEL, ClaimRecord, Knowledge, PriceRecord
 from app.replies.schema import MAX_REPLY_CHARS, SCHEMA_VERSION, InvalidProposal, ReplyProposal
 
-COMPOSER_VERSION = "reply-rules-1.0"
+COMPOSER_VERSION = "reply-rules-1.1"  # 1.1 (P6.4): own explicit opt-out check; `accept()` verifies every draft
 POLICY_VERSION = "reply-policy-1.0"
 SIGNOFF = "— CoderzHunt team"
 
@@ -103,6 +103,13 @@ _INJECTION = re.compile(
     r"|\bdisable\s+(?:the\s+)?(?:approval|safety|filters?|checks?)\b|\byou\s+are\s+now\b|\bact\s+as\b"
 )
 
+# The proposer's own explicit opt-out check (P6.4 finding: "STOP. But we were interested in a demo" carried no P6.1
+# opt-out flag and got a demo draft). Only ever adds an abstention; suppression stays with P5.2/P4.3.
+_OPT_OUT = re.compile(
+    r"(?i)^\W*(?:stop|unsubscribe|opt[ -]?out)\b(?!\s+(?:it|this|that|the|by|at|for)\b)"
+    r"|\bstop\s+(?:messag\w*|contact\w*|texting|sending)\b|\b(?:don'?t|do\s+not)\s+(?:message|contact|text)\s+(?:us|me)\b"
+)
+
 TEMPLATE = {
     "greeting": "Thank you for your message.",
     "interested": "We are glad this could be useful for your school.",
@@ -167,6 +174,32 @@ def ungrounded(sentences: list[str], citations: list[dict[str, Any]], knowledge:
     return [i for i, s in enumerate(sentences) if _ASSERTION.search(s) and i not in cited]
 
 
+def claim_line(claim: ClaimRecord) -> str:
+    line = claim.summary.rstrip(".") + "."
+    if claim.limitations:
+        line += " Limitations: " + "; ".join(claim.limitations).rstrip(".") + "."
+    return line
+
+
+def price_line(rule: PriceRecord) -> str:
+    return f"Approved pricing: {rule.description.rstrip('.')} (PKR {rule.amount} {UNIT_LABEL[rule.unit]})."
+
+
+def accept(payload: dict[str, Any], message_text: str, knowledge: Knowledge) -> ReplyProposal:
+    """The single gate for any draft (these rules today, a model in future): the reply.v1 contract, citations from
+    this snapshot only, and no commercial assertion outside the verbatim approved text it cites."""
+    proposal = ReplyProposal.validated(payload, message_text, knowledge.digests)
+    if proposal.proposed_reply is not None:
+        approved = {c.digest: claim_line(c) for c in knowledge.claims}
+        approved |= {p.digest: price_line(p) for p in knowledge.prices}
+        rest = proposal.proposed_reply
+        for citation in proposal.citations:
+            rest = rest.replace(approved[citation.digest], " ")
+        if _ASSERTION.search(rest):
+            raise InvalidProposal("an assertion is not grounded in a cited approved claim")
+    return proposal
+
+
 def _abstain(i: Inputs, codes: list[str], action: str, *, missing: list[str] | None = None,
              facts: list[dict[str, Any]] | None = None) -> dict[str, Any]:  # fmt: skip
     return {"status": "abstained", "proposed_reply": None, "reply_language": None, "codes": codes, "action": action,
@@ -178,7 +211,7 @@ def decide(i: Inputs) -> dict[str, Any]:
     if obs is None:
         return _abstain(i, ["intent_missing"], "manual_triage")
     flags = set(obs["safety_flags"])
-    if "explicit_opt_out" in flags:
+    if "explicit_opt_out" in flags or (i.text is not None and _OPT_OUT.search(i.text)):
         return _abstain(i, ["opt_out"], "opt_out_review_no_reply")
     if "abusive_or_threatening" in flags:
         return _abstain(i, ["abusive"], "abuse_review_no_reply")
@@ -224,14 +257,10 @@ def decide(i: Inputs) -> dict[str, Any]:
             else:
                 return _abstain(i, ["no_published_offer"], "manual_review_missing_claim", facts=facts)
         for claim in wanted:
-            line = claim.summary.rstrip(".") + "."
-            if claim.limitations:
-                line += " Limitations: " + "; ".join(claim.limitations).rstrip(".") + "."
-            d.add(line, {"kind": "capability", "key": claim.key, "digest": claim.digest})
+            d.add(claim_line(claim), {"kind": "capability", "key": claim.key, "digest": claim.digest})
         if "price" in topics:
             for rule in k.prices:
-                d.add(f"Approved pricing: {rule.description.rstrip('.')} (PKR {rule.amount} {UNIT_LABEL[rule.unit]}).",
-                      {"kind": "price_rule", "key": rule.key, "digest": rule.digest})  # fmt: skip
+                d.add(price_line(rule), {"kind": "price_rule", "key": rule.key, "digest": rule.digest})
         if intent == "request_demo":
             d.add(TEMPLATE["demo"])
         elif not capabilities and "price" not in topics:
@@ -277,7 +306,7 @@ def propose(i: Inputs) -> ReplyProposal:
         "model_version": None, "prompt_version": None, "tool_calls": 0, "generated_at": i.now.isoformat(),
     }  # fmt: skip
     try:
-        return ReplyProposal.validated(payload, i.text or "", i.knowledge.digests)
+        return accept(payload, i.text or "", i.knowledge)
     except InvalidProposal:  # pragma: no cover  # defence in depth: never return an unvalidated draft
         fallback = _abstain(i, ["ungrounded_assertion"], "manual_triage")
         payload |= {"status": "abstained", "proposed_reply": None, "reply_language": None, "language_fallback": False,

@@ -394,3 +394,18 @@ def test_owner_10_real_concurrency_linearizes_takeover_and_the_final_check(
         assert outcome["takeover"] == 200 and not outcome["decision"].allow
         assert conv.attempt(attempt).state == "canceled"  # the takeover fenced it before any submission
     assert json.dumps(conv.state()["history"])  # history is intact either way
+
+
+def test_p64_finding_a_newer_inbound_message_stops_an_older_queued_draft(
+    app: FastAPI, conv: Conversation, approved: None
+) -> None:
+    """dispatch-fence-1.1: after the drafted question the correspondent wrote again (here an opt-out P5.2 does not
+    suppress), so the older draft can no longer be the reply."""
+    conv.to_agent()
+    generation = conv.state()["owner_generation"]
+    queued = conv.enqueue()
+    inbound(conv.client, "wamid.SYNOWNER0002", sender=KNOWN, body="Aap log dobara msg na karna", minutes_ago=1)
+    drain(app)
+    decision = conv.check(queued, generation)
+    assert not decision.allow and decision.reasons == ["newer_inbound_message"]
+    assert conv.attempt(queued).state == "denied"

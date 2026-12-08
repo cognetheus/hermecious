@@ -11,11 +11,17 @@ any network call:
 - if the final check commits first, the attempt was **submitted before the takeover**. It cannot be recalled, and is
   shown as such. A timeout after submission is `indeterminate` and is never retried automatically.
 
-**Checks, in order:** the attempt is still queued; the owner is the agent; the owner generation equals the expected
-one and the one it was queued under; the reply proposal is this conversation's current, unrejected draft; the reply
-has a P4.4-style approval (none exists before P6.5, so this denies); P4.3 eligibility for the contact and purpose
-(suppression, consent, service window, template, accountable human); the global kill switch; the P5.5 live gate; and
-the connection.
+**Checks, in order:**
+- the attempt is still queued;
+- the owner is the agent;
+- the owner generation equals the expected one and the one it was queued under;
+- the reply proposal is this conversation's current, unrejected draft;
+- no newer inbound message exists in the conversation (1.1, a P6.4 finding);
+- the reply has a P4.4-style approval (none exists before P6.5, so this denies);
+- P4.3 eligibility for the contact and purpose (suppression, consent, service window, template, accountable human);
+- the global kill switch;
+- the P5.5 live gate;
+- the connection.
 """
 
 import uuid
@@ -24,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -36,9 +42,9 @@ from app.release import service as release
 from app.replies import service as replies
 from app.replies.models import ReplyProposalReview, ReplyProposalRow
 from app.whatsapp import content
-from app.whatsapp.models import ProviderConnection
+from app.whatsapp.models import ProviderConnection, ProviderEventItem, ProviderInboundMessage
 
-FENCE_VERSION = "dispatch-fence-1.0"
+FENCE_VERSION = "dispatch-fence-1.1"  # 1.1 (P6.4 finding): deny when a newer inbound exists
 
 
 @dataclass(frozen=True)
@@ -136,6 +142,8 @@ def _reasons(
     rejected = db.scalar(select(ReplyProposalReview.id).where(ReplyProposalReview.proposal_id == proposal.id))
     if latest.get("id") != str(proposal.id) or latest.get("stale") or rejected is not None:
         return ["reply_not_current"]
+    if _newer_inbound(db, org, proposal.inbound_message_id):  # e.g. an opt-out after the drafted question (P6.4)
+        return ["newer_inbound_message"]
     if not APPROVAL(proposal):
         return ["reply_not_approved"]
     reasons: list[str] = []
@@ -153,6 +161,31 @@ def _reasons(
     if connection is None or not connection.enabled or connection.organization_id != org:
         reasons.append("connection_unavailable")
     return reasons
+
+
+def _newer_inbound(db: Session, org: uuid.UUID, message_id: uuid.UUID) -> bool:
+    """Did the correspondent write again (by arrival order or provider time) after the drafted message?"""
+    drafted = db.execute(
+        select(ProviderInboundMessage, ProviderEventItem.arrival_seq)
+        .join(ProviderEventItem, ProviderEventItem.id == ProviderInboundMessage.event_item_id)
+        .where(ProviderInboundMessage.organization_id == org, ProviderInboundMessage.id == message_id)
+    ).first()
+    if drafted is None:
+        return True
+    m, seq = drafted
+    newer = db.scalar(
+        select(ProviderInboundMessage.id)
+        .join(ProviderEventItem, ProviderEventItem.id == ProviderInboundMessage.event_item_id)
+        .where(
+            ProviderInboundMessage.organization_id == org, ProviderInboundMessage.id != m.id,
+            ProviderInboundMessage.provider_connection_id == m.provider_connection_id,
+            ProviderInboundMessage.sender_key_id == m.sender_key_id,
+            ProviderInboundMessage.sender_digest == m.sender_digest,
+            or_(ProviderEventItem.arrival_seq > seq, ProviderInboundMessage.provider_timestamp > m.provider_timestamp),
+        )
+        .limit(1)
+    )  # fmt: skip
+    return newer is not None
 
 
 def submit(db: Session, *, org: uuid.UUID, attempt_id: uuid.UUID, transport: Transport, now: datetime) -> str:

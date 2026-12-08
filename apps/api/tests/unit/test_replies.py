@@ -181,3 +181,35 @@ def test_know_07_safety_outranks_every_question_and_unavailable_content_never_dr
     assert (missing.status, missing.abstention_codes) == ("abstained", ["content_unavailable"])
     no_intent = propose(Inputs("m-1", "fees module hai?", "available", None, OFFERS["core"], True, NOW))
     assert no_intent.abstention_codes == ["intent_missing"]
+
+
+# --- P6.4 findings (reply-rules-1.1) -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text", ["STOP. But we were interested in a demo", "stop messaging us, we may want a demo later", "Unsubscribe!"]
+)
+def test_p64_an_explicit_stop_wins_even_when_p61_misses_it(text: str) -> None:
+    proposal = run(text)
+    assert (proposal.status, proposal.recommended_action, proposal.abstention_codes) == (
+        "abstained", "opt_out_review_no_reply", ["opt_out"],
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("text", ["Don't stop the fee module demo, can you show it?", "Stop by our office for a demo"])
+def test_p64_the_own_opt_out_check_ignores_non_opt_out_uses_of_stop(text: str) -> None:
+    assert run(text).recommended_action != "opt_out_review_no_reply"
+
+
+@pytest.mark.parametrize(
+    "extra", [" We offer a 20% discount this month.", " Our system integrates with JazzCash.", " Delivered in 3 days."]
+)
+def test_p64_accept_is_the_single_gate_and_refuses_uncited_assertions_in_any_draft(extra: str) -> None:
+    proposal = run("Do you track fee arrears?", offer="core")
+    assert proposal.status == "proposed" and proposal.citations
+    payload = proposal.model_dump(mode="json")
+    assert composer.accept(payload, "Do you track fee arrears?", OFFERS["core"]).proposed_reply  # the real draft passes
+    payload["proposed_reply"] += extra
+    ReplyProposal.validated(payload, "Do you track fee arrears?", OFFERS["core"].digests)  # the schema alone would pass
+    with pytest.raises(InvalidProposal, match="not grounded"):
+        composer.accept(payload, "Do you track fee arrears?", OFFERS["core"])
