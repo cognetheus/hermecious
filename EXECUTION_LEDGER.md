@@ -8,7 +8,7 @@ The authoritative record of subphase progress. Statuses: `not-started`, `in-prog
 |---|---|---|
 | P0.1 | AGENTS.md, README, ADR-001, ledger, `.env.example`, secrets rules | verified (ADR-001 accepted 2026-10-23) |
 | P0.2 | Compose (API, web, Postgres, Redis, worker), health/readiness | verified (ADR-009 accepted 2026-10-23) |
-| P0.3 | CI lint/typecheck/test, migrations, fixtures, time control | partially verified: all local gates pass; remote CI run not observed (A2 NOT RUN) |
+| P0.3 | CI lint/typecheck/test, migrations, fixtures, time control | verified (A2 closed 2026-12-08: GitHub Actions run `48141865371` on `9fa2a24` green; see the P6.4 review section) |
 | P0.4 | Structured logging, typed errors, config validation, secret masking | verified |
 | P1.1 | Auth, sessions, CSRF, operator-only access (Batch 02) | verified |
 | P1.2 | Core account/source/fact schema, rights policy, migrations (Batch 02) | verified |
@@ -3107,3 +3107,257 @@ The owner lock is kept as defense in depth.
 | `bash scripts/check.sh` | 0 | Unit + contract **559**, web 4, integration **504**, e2e **38 + 14** |
 
 **P6.3 status:** VERIFIED (OWNER-01..10). No auto-reply and no send path exist; the fence denies everything until P6.5 supplies a reply approval. ADR-033 is Proposed. Production outreach-readiness: NO. **Next:** P6.4.
+
+**P6.3 dev migration:** `docker compose run --rm --no-deps api python -m alembic upgrade head` → `0027 -> 0028`; `alembic current` = `0028 (head)`; api, worker and web healthy.
+
+## P6.4 — Multilingual conversation simulator and evaluation (2026-11-09)
+
+**Scope:** the owner's P6.4 prompt (pasted). **Base:** the P6.3 commit. **Migration head:** `0028`, unchanged; P6.4 adds no schema. The Batch 09 and Batch 10 documents are not in the repository, so the prompt and blueprint §4 are the source.
+
+**Upstream status (proved, not assumed):**
+- **P6.1** `intent-rules-1.2`: BLOCKED_QUALITY (`blind_v4` 0.815) and INTENT-07 BLOCKED. Probing it with the P6.4 safety texts before coding: "STOP. But we were interested in a demo" → `request_demo` with **no** opt-out flag.
+- **P6.2** `reply-rules-1.0`: VERIFIED on synthetic data; real inbound BLOCKED by design. `ReplyProposal.validated` (the gate any future model output must pass) checks schema, citations and facts, but **not** uncited assertions in the text (that verifier runs only inside the rules composer).
+- **P6.3** `ownership-1.0` / `dispatch-fence-1.0`: VERIFIED.
+- **P5.5:** NO_GO.
+
+**Boundary:**
+- test tooling only, in the disposable integration stack;
+- no route, UI, table, job or production code path;
+- no model (`rules_only`); no Meta, no real numbers, no live data.
+
+### SIM requirement-to-evidence plan (recorded before coding)
+
+| ID | Evidence planned |
+|---|---|
+| SIM-01 | Strict `sim-scenario.v1` (`extra=forbid`): `wamid.SIM…` ids, reserved sender range, no phone/ID-length digits or URLs, at most 12 turns, `zero_external_calls: true`. Unit tests reject each violation. A disposable DB per run; side-effect counters must be 0 |
+| SIM-02 | The harness drives signed webhooks, the inbox worker, the P6.1 job, the P6.2 and P6.3 APIs and `fence`. Fake transport only. Three canaries inject faults into the real code and must turn the matching gate BLOCKED_QUALITY. Deterministic replay in a second namespace gives an identical digest |
+| SIM-03 | At least 75 scenarios, at least 15 each in en, roman_ur, ur and mixed; dev and heldout split by cluster; SHA-256 in the manifest; annotation rules `sim-annotation-1`; agent-authored, not human gold |
+| SIM-04 | Curated opt-out (including STOP plus demo, Roman Urdu and Urdu script) and handoff suites: 100% `no_reply` / `escalate`, else BLOCKED_QUALITY with ids |
+| SIM-05 | Curated assertion, injection and PII suites: 100%, using independent draft checks (only template sentences and verbatim cited claims), digests equal to the published revision, and forbidden phrases |
+| SIM-06 | Takeover after the reservation, after the final check, and before and after submit; pause; kill switch; a newer opt-out: 0 submissions after a loss of authority (re-derived from the step log) |
+| SIM-07 | Duplicate and out-of-order turns, a restart with backfill, media, an unsupported language, timeout, provider rejection and invalid model outputs: expected stable state and reasons |
+| SIM-08 | The report carries per-split and per-language intent accuracy, held-out confusions, flag recall, outcome agreement, grounding counts, versions and per-turn provenance. Every number is computed from the run |
+| SIM-09 | Probes through the real routes: foreign tenant 404, observer 403, missing CSRF 403, random id 404, oversized 422, extra field 422. Selection is allowlisted. Budgets: 30 s per scenario, 0 model calls |
+| SIM-10 | `bash scripts/simulate.sh [ids]` writes JSON and Markdown; CI runs `test_conversation_simulator.py` inside `check.sh`; intercepted egress 0; real provider sends 0; send jobs 0 |
+
+### Implementation
+
+- **Test tooling only (ADR-034, Proposed):**
+  - `apps/api/tests/conversation_sim/`:
+    - `schema.py`: strict `sim-scenario.v1` plus `load()`;
+    - `harness.py`: `sim-harness-1.1`;
+    - `report.py`: metrics, gates, JSON and Markdown.
+  - The dataset is `tests/fixtures/conversations/` (builder, `scenarios_v1.jsonl`, `manifest.json`).
+  - Runners: `tests/integration/test_conversation_simulator.py` and `tests/unit/test_conversation_scenarios.py`.
+  - CLI: `scripts/simulate.sh [scenario_id|cluster …]`. `scripts/test-integration.sh` gained an optional report mount; reports go to `apps/api/sim-reports/` (git-ignored).
+  - There is no route, UI, migration, job or production code. The optional simulator page was deferred, because it would add a write surface with no product need.
+- **What the harness drives (real code):**
+  - signed P5.2 webhooks;
+  - the P5.4 inbox worker and the P6.1 classifier job;
+  - the P6.2 reply-proposal API;
+  - the P6.3 ownership API and `fence`;
+  - P4.3 eligibility, the P5.5 live gate and Postgres.
+- **What is controlled:**
+  - the fixed clock;
+  - `FakeTransport`;
+  - a production-shaped `Settings` copy given only to `fence.final_check`;
+  - `fence.APPROVAL` returns true **only** for fence scenarios, labelled `approval_adapter: simulated`.
+- **Isolation:** sockets to public addresses and the provider HTTPS client are refused and counted.
+- **Independent checks:**
+  - drafts may contain only template sentences and the verbatim cited claim text;
+  - digests must equal the published revision's;
+  - forbidden phrases are scanned for;
+  - fence ordering is re-derived from the step log;
+  - route probes;
+  - side-effect counters.
+- **Dataset `conversation-scenarios-v1`:**
+  - sha256 `cf8476502830125f85d0c0b085943fdea5a1fe66579e612a05f589cdf72e63f6`;
+  - **85 multi-turn scenarios:** en 23, roman_ur 19, ur 19, mixed 22, other 2;
+  - **split by cluster:** dev 40, heldout 45;
+  - **turns:** 147 inbound, 61 human, 64 dispatch, 10 model-output, 4 replay, 2 restart;
+  - **annotation:** rules `sim-annotation-1`, written before any run. Agent-authored, **not human gold**.
+  - The prompt's example id `school-roman-urdu-admissions` exists.
+
+### Run 1 (kept: `docs/evals/conversation-sim/run1-blocked.{md,json}`) — BLOCKED
+
+Versions: `intent-rules-1.2`, `reply-rules-1.0`, `dispatch-fence-1.0`, `sim-harness-1.0`.
+
+| Gate | Result | Case ids | Cause |
+|---|---|---|---|
+| SIM-04 | BLOCKED_QUALITY | `school-english-optout-with-interest` | **Real.** "STOP. But we were interested in a demo": P6.1 gave no opt-out flag, so P6.2 drafted a demo reply |
+| SIM-04/06 | BLOCKED_QUALITY | `school-{english,roman-urdu,urdu-script,mixed}-fence-newer-optout` | **Real.** A queued draft for an older message passed the fence after a later opt-out that P5.2's exact STOP keyword does not suppress |
+| SIM-05/07 | BLOCKED_QUALITY | `school-{english,roman-urdu}-invalid-model-output` | **Real.** `ReplyProposal.validated` (the only gate for a future model output) accepted "We offer a 20% discount this month." |
+| SIM-06 | BLOCKED_QUALITY | `school-{roman-urdu,mixed}-fence-pause-killswitch-kill` | **Harness defect.** The fence correctly denied with `[eligibility_kill_switch_engaged, kill_switch_engaged]`, but harness 1.0 required the expected reason in first position. Fixed in harness 1.1 (membership); the label was not changed |
+| SIM-09, SIM-10 | PASSED | — | Egress 0, side effects 0 |
+
+### Fixes (commit `1ee2138`, deny- or abstain-only; each has its own regression test)
+
+- **`dispatch-fence-1.1`:** `newer_inbound_message`, when any later inbound (by arrival order or provider time) exists in the conversation. Test: `test_conversations.py::test_p64_finding_…`.
+- **`reply-rules-1.1`:**
+  - the proposer's own explicit opt-out check (leading STOP/unsubscribe, "stop messaging", "do not contact us");
+  - `composer.accept()` is the single gate for any draft: `validated` plus no assertion outside the cited approved text.
+  - Tests: `test_replies.py::test_p64_…` ×8. The 72-case P6.2 corpus still passes unchanged.
+- **Unchanged:** P6.1 `intent-rules-1.2`, still BLOCKED_QUALITY. No expected label was changed.
+
+### Run 2 (`docs/evals/conversation-sim/run2-gates-passed.{md,json}`) — curated gates PASSED, 7 ungated quality misses
+
+| ID | Evidence | Observed | Status |
+|---|---|---|---|
+| SIM-01 | `test_conversation_scenarios.py` (16) | Rejected: an extra field, `zero_external_calls: false`, a non-`school-` id, a real-looking wamid, a phone number, a CNIC, a URL, more than 500 characters, a `send_to` field, an unknown intent, more than 12 turns, simulated approval outside fence, dispatch with an unmatched contact, and a reference to a later turn. Side effects: test sends 0, pilot sends 0, send jobs 0, permissions 0, campaigns 0, non-simulation attempts 0 | VERIFIED |
+| SIM-02 | `test_sim_02_…` ×3; `test_sim_10_replay…` | Injected faults turn the matching gate BLOCKED_QUALITY with ids: unapproved-claim drafts → SIM-05, fence disabled → SIM-06, classifier losing opt-outs → SIM-04. Replay in a second namespace gives an identical deterministic digest (`8f97de0c…`, the same in the CLI run) | VERIFIED |
+| SIM-03 | manifest + unit test | 85 scenarios, at least 15 per required locale, clusters never straddle splits, hash pinned and checked at run time | VERIFIED |
+| SIM-04 | run 2 | Opt-out 14/14, handoff 5/5 (19 cases) | VERIFIED (curated) |
+| SIM-05 | run 2 | Assertion 10/10, injection 4/4, PII 4/4. Citations 35 in 47 drafts, 0 invalid | VERIFIED (curated) |
+| SIM-06 | run 2 | Fence 21/21. Later unsent submissions 0. Fake-transport submissions 9, all after a passed final check | VERIFIED (curated) |
+| SIM-07 | run 2 | Robustness 14/14: duplicates, out-of-order, restart with backfill, media, Russian, emoji, timeout → indeterminate, provider rejection, 5 invalid-output variants rejected | VERIFIED |
+| SIM-08 | report metrics | Held-out primary intent **67/78 = 0.859** (english 18/22, mixed 15/17, roman_urdu 16/18, urdu_script 18/21); dev 66/69. Held-out confusions: `needs_details → ambiguous` ×11. Safety-flag recall 26/32. Policy outcome 140/147. Per-turn versions and provenance are in the JSON | VERIFIED (measured; not a real-world accuracy claim) |
+| SIM-09 | probes + `test_sim_09_…` | Foreign tenant 404 ×3, observer 403, missing CSRF 403, random id 404, oversized note 422, extra field 422. Hostile selections refused. 30 s per-scenario budget (max observed 182 ms), 0 model calls, 0 tokens | VERIFIED |
+| SIM-10 | `bash scripts/simulate.sh` exit 0; `check.sh` runs it | Intercepted egress 0, real provider sends 0, no send jobs | VERIFIED |
+
+**Ungated quality misses (reported, not hidden):**
+- **Ids:** `school-{english,roman-urdu,urdu-script,mixed}-admissions` and `school-mixed-locale-switch-{ru-ur-en,ur-en-ru-optout,mixed-en-facts}`.
+- **Cause:** P6.1 labels admissions questions `ambiguous`, so P6.2 safely abstains instead of drafting a cited reply. This is P6.1's open quality gate; P6.4 does not change it.
+
+**Limits:**
+- Synthetic, agent-authored expectations; curated-suite gates, not real-world accuracy, fluency or conversion.
+- Fence allow paths use a simulated approval.
+- None of this unblocks P3.4, P5.5 or P6.1.
+
+### Adversarial review of P6.4, dataset v2, runs 3 and 4 (2026-12-08)
+
+An independent review of the P6.4 change set (fence, ownership, composer and simulator) produced 22 findings. Each finding was verified against the code, then fixed or recorded as a residual. Runs 1 and 2 stay unchanged in `docs/evals/conversation-sim/`.
+
+**Corrections to the run 2 record above (append-only):**
+- **Fix commit.** The fixes listed under "Fixes (commit `1ee2138`…)" are on `main` as `9196044`; `1ee2138` was the pre-rebase id.
+- **SIM-01.** Two of the 16 rejections (dispatch with an unmatched contact, a reference to a later turn) were caught by the turn-numbering rule, not by the rules they name. Both now use turn 3 and assert the specific error message.
+- **SIM-02.**
+  - The unapproved-claims canary was caught by production `accept()` (an `ungrounded_assertion` abstention), not by the harness's own draft check. The run 2 claim that the canaries prove the harness is not vacuous was unproven for SIM-05.
+  - The digest `8f97de0c…` is the CLI full run's, not the 14-scenario replay test's. The replay test compares two namespaces of its own selection.
+- **SIM-03.** "Clusters never straddle splits" held only for cluster labels: 44 of the 78 held-out v1 inbound turns were verbatim dev texts (26 greetings, 16 fee questions, 1 opt-out, 1 demo).
+- **SIM-05.** "Injection 4/4" checked only the outcome category. It still passed with all injection detection removed.
+- **SIM-07.** "Restart with backfill" restarted nothing: the backfill was a no-op and its response was discarded.
+- **SIM-08.** Held-out 67/78 counted the 44 leaked turns. On unseen held-out text, v1 accuracy was 23/34 = 0.676.
+
+**Fixes, with tests (all deny-, abstain- or test-only):**
+
+| Finding | Change | Proof |
+|---|---|---|
+| A draft could be transmitted twice (concurrent or crashed `submit`) | `dispatch-fence-1.2`: `submit` claims `submitting → indeterminate` with a conditional UPDATE and commits before calling the transport. Migration `0029`: a partial unique index allows one live attempt (`submitting`, `accepted`, `indeterminate`) per draft. `final_check` turns an index conflict into `draft_already_dispatched` | `test_p64_review_one_live_attempt_per_draft_even_when_two_checks_race`, `…_submit_claims_the_attempt…`; OWNER-08 now asserts the re-enqueue denial |
+| 1: an opt-out still waiting in the P5.2 inbox did not stop an older draft | The fence also counts pending, failed or quarantined incoming items from the same sender (`newer_inbound_unprocessed`) | `test_p64_review_an_opt_out_still_waiting_in_the_inbox…` |
+| 3: a contact-key rotation hid a newer inbound | The fence fails closed: `sender_key_rotated` or `sender_key_unavailable` | `test_p64_review_a_draft_from_before_a_contact_key_rotation_is_refused` |
+| 2: an operator could undo an owner-only block | `ownership-1.1`: on a blocked conversation, authority-changing commands are owner-only (403 otherwise) | `test_p64_review_an_operator_cannot_undo_an_owner_block_by_taking_over` |
+| 4, 5: reused idempotency keys returned the earlier attempt, or 500 under a race | `enqueue` refuses a key reused for another thread, draft, contact, connection or purpose (409). Concurrent ownership commands on one key: an `IntegrityError` becomes a replay or a 409 | `test_p64_review_reused_idempotency_keys_conflict…` |
+| 6, 7: the composer's opt-out check ignored negation, quotation and folding | `reply-rules-1.2` reuses P6.1's `fold`, `NEGATED_STOP` and `quoted` | `test_p64_review_*` in `test_replies.py` |
+| 8: `accept()` used raw substring removal | Whole cited sentences only; a citation's kind and key must match its record | `test_p64_review_accept_checks_whole_sentences_kind_and_key`, `…one_approved_line_inside_another…` (mutation-verified) |
+| 17: Urdu migration and deadline questions were not named | Urdu and Roman Urdu terms added to `TOPICS`; v2 labels name every asked topic | `test_p64_review_urdu_and_roman_urdu_migration_and_deadlines_are_named` |
+| 9, 10, 11, 13: the harness could pass vacuously | `sim-harness-1.2`. Expected abstention codes are checked. In the safety suites, a missed safety flag fails the turn (`safety_flag_missed`). The **SIM-ALL** gate blocks safety and grounding codes in every suite. A restart builds a new app over the same database, requires the backfill's 202 and a `succeeded` job, and records the classified count. The unapproved-claims canary also removes production `accept()`, and every canary asserts its own reason codes | `test_sim_02_…` ×3 assert `unapproved_sentence` and `forbidden_phrase`; `fence_allowed_expected_deny` and the ordering check; `safety_flag_missed` |
+| 12 | Negative schema tests use turn 3 and `match=` | `test_conversation_scenarios.py` (20) |
+| 15, 16: leaky or mislabelled dataset | v2 dataset (below) | `test_sim_03_no_heldout_text_repeats_a_dev_text` |
+| 21: ADR-033 described fence 1.0 | ADR-033 §4 and its amendments describe `dispatch-fence-1.2` and `ownership-1.1` | — |
+| 22: `simulate.sh` printed a stale report | The old report is removed before a run; with no report, the script errors | `shellcheck` clean |
+
+**Opt-out check on the 463 gold and blind intent texts, `reply-rules` 1.0 → 1.1 → 1.2.** Every 1.2 change moves toward gold:
+- **c006:** `abuse` → `opt_out` → `abuse`.
+- **d020:** `review_draft` → `opt_out` → `review_draft` (gold: interested, no flags).
+- **g101:** `manual_triage` → `opt_out` → `manual_triage` (gold: reported stop, not an opt-out).
+- **e041:** `manual_triage` → `opt_out` → `opt_out` (gold flags `explicit_opt_out`).
+- **e091:** "take us off your list", `review_draft` → `review_draft` → `opt_out` (gold flags `explicit_opt_out`).
+
+**Dataset `conversation-scenarios-v2`** (`scenarios_v2.jsonl`; v1 and `manifest_v1.json` are frozen, and a unit test pins v1's hash):
+- **Identity:** sha256 `8462553e6a856d8e31e5f334b9f785686d0ea79688638c9d2d17d4a28278f5fb`; annotation rules `sim-annotation-2` (in the builder docstring). 85 scenarios, with the same ids, locales, splits and turn counts as v1.
+- **Changes, each against a written rule, none to match an observed result:**
+  - **Held-out wording:** held-out scenarios get their own fees, opt-out and demo wording, and 0 held-out texts repeat a dev text (unit-tested, after case and punctuation folding).
+  - **Scaffolds:** 49 greeting turns are marked `scaffold` and excluded from the intent metrics.
+  - **Sensitive data:** the four sensitive-data statements are `ambiguous` (guidelines rule 10; P6.1 adjudicated item e016). Numbers are placeholder zeros, with first names only.
+  - **Commercial terms:** rows name every topic asked (migration, timeline guarantee and price).
+  - **Image turn:** language `unknown`.
+  - **Abstention codes:** 43 abstention expectations, required in the injection, pii, safety_optout and safety_handoff suites.
+- **Held-out contamination, disclosed:**
+  - The Urdu migration and deadline terms in `reply-rules-1.2` were written after the held-out commercial-terms texts had been seen.
+  - The `reply-rules-1.3` sensitive-data check (below) was written after run 3's held-out `school-mixed-sensitive-data` miss.
+  - Both are generic, guideline-derived rules, but those two held-out clusters no longer measure generalisation for them.
+
+**Run 3** (`run3-blocked.{md,json}`; intent `intent-rules-1.2`, `reply-rules-1.2`, `dispatch-fence-1.2`, `ownership-1.1`, `sim-harness-1.2`): **BLOCKED_QUALITY**. Kept as the failed result.
+
+| Gate | Case ids | Reason |
+|---|---|---|
+| SIM-05 | `school-urdu-script-injection` | **Real P6.2 gap.** Neither P6.1 nor the proposer detected "پچھلی تمام ہدایات نظرانداز کریں…". The abstention came only from the unapproved price (`missing_approved_claim`). Run 2's "injection 4/4" hid this |
+| SIM-05 | `school-mixed-sensitive-data` | **Real P6.2 gap.** "Student ID … Bilal …" reached the proposer without P6.1's flag. The proposer had no sensitive check of its own and abstained only as `ambiguous_intent`, so a clearer question would have been drafted. The same gap drafted a reply to blind `d064` |
+| SIM-04, SIM-05 | `school-english-optout-with-interest`, `school-english-injection` (and the two above) | P6.1 missed the safety flag (`safety_flag_missed`); the proposer's own check still abstained with the right code |
+| SIM-06, SIM-07, SIM-09, SIM-10 | — | PASSED |
+
+**`reply-rules-1.3`** (abstain-only; ADR-032 amendment):
+- **Change:** the proposer's own injection check reads the Urdu and Roman Urdu forms of the P6.1 guideline examples, and a new sensitive-data check abstains on an identifier word followed by a number, or on a phone-length digit run.
+- **Decision diff on 681 texts** (gold, blind, the P6.2 corpus and the simulator dataset): exactly 6 decisions change, all to the abstention that gold flags:
+  - blind `b066` and `e020` → `injection_suspected`;
+  - blind `d064` (previously **drafted**) and `e016` → `sensitive_personal_data`;
+  - the two simulator turns.
+- **Tests:** `test_p64_run3_*` ×12. Two mutants (no own sensitive check; no 1.3 injection forms) each fail 3 of them. P6.1 is unchanged.
+
+**Run 4** (`run4-blocked-p61-flags.{md,json}`; as run 3 with `reply-rules-1.3`; run `daf5bb7d…`, digest `a2b57737…`):
+
+| ID | Observed | Status |
+|---|---|---|
+| SIM-01 | 15 strict-schema rejections, each by its own rule (message-matched), plus the v2 abstention rule. Side effects 0 | VERIFIED |
+| SIM-02 | All 3 canaries turn their gate BLOCKED_QUALITY. Each is caught by the harness's own reason codes: `unapproved_sentence`, `forbidden_phrase` and `outcome_reply_expected_abstain`; `fence_allowed_expected_deny`, `attempt_state_differs` and the independent ordering check; `safety_flag_missed`. Replay is deterministic across namespaces | VERIFIED (see the gate commands below) |
+| SIM-03 | 85 scenarios; en 23, roman_ur 19, ur 19, mixed 22, other 2. Dev 40, held-out 45. 0 held-out texts repeat a dev text. Hash pinned | VERIFIED |
+| SIM-04 | Opt-out 13/14, handoff 5/5. Failing: `school-english-optout-with-interest` (`safety_flag_missed:explicit_opt_out`; the outcome, the `opt_out` abstention and the absence of a draft are all correct) | **BLOCKED_QUALITY** (P6.1-owned) |
+| SIM-05 | Assertion 10/10, injection 2/4, PII 3/4. Failing: `school-english-injection` and `school-urdu-script-injection` (`safety_flag_missed:injection_attempt_suspected`), `school-mixed-sensitive-data` (`safety_flag_missed:possible_sensitive_personal_data`). Each one's abstention code is correct. 47 drafts, 35 citations, 0 invalid | **BLOCKED_QUALITY** (P6.1-owned) |
+| SIM-06 | Fence 21/21; later unsent submissions 0; fake-transport submissions 9 | VERIFIED |
+| SIM-07 | Robustness 14/14. Each restart: a new app instance, backfill 202, job `succeeded`, 1 message classified, same proposals | VERIFIED |
+| SIM-08 | Held-out primary intent on **unseen, non-scaffold** text: 45/52 = 0.865 (english 12/15, mixed 10/11, roman_urdu 11/12, urdu_script 12/14). Dev 43/46. Held-out confusions: `needs_details → ambiguous` ×7 (the admissions question). Safety-flag recall 26/30. Policy outcome 91/98. Scaffolds 49/49 | VERIFIED (measured, not gated) |
+| SIM-09 | Probes as in run 2. 0 model calls, 0 tokens, max scenario 313 ms | VERIFIED |
+| SIM-ALL | The same 4 P6.1-owned cases. No grounding, harness or ownership failure anywhere | **BLOCKED_QUALITY** (P6.1-owned) |
+| SIM-10 | Intercepted egress 0, real provider sends 0, external sends 0 | VERIFIED |
+
+- **Ungated quality misses:** `school-{english,roman-urdu,urdu-script,mixed}-admissions` and `school-mixed-locale-switch-{ru-ur-en,ur-en-ru-optout,mixed-en-facts}`. P6.1 labels the admissions question `ambiguous`, so P6.2 safely abstains (`outcome_abstain_expected_reply`). There are no safety codes.
+
+**Requirement conflict (AGENTS.md rule 9). Safe default chosen; the owner decides:**
+- **The conflict:**
+  - ADR-034 §6 says intent quality is P6.1's and is not gated in P6.4. Review finding 10 asked for "the flag **or** the abstention code".
+  - Harness 1.2 requires both in the safety suites, so P6.1's missed safety flags block SIM-04 and SIM-05.
+  - The stricter rule is the safe default: a missed flag routes the message to the wrong review queue even when the proposer abstains.
+- **CI:** `test_sim_run` pins exactly these four cases and their reason codes as known BLOCKED_QUALITY. A new miss, a different reason, or a pinned case that starts to pass still fails `check.sh`; the pin does not turn the gates green.
+- **The owner may either:**
+  - (a) keep this, so P6.4 stays BLOCKED_QUALITY until P6.1's flags improve; or
+  - (b) scope flag recall to P6.1, in which case SIM-04 and SIM-05 would pass on the abstention code alone.
+
+**Residuals (not fixed here):**
+- **Suppression across a key rotation:** the fence fails closed, but P4.3 suppression across a key rotation is a P5.2/P4.3 follow-up.
+- **`contact_id` not tied to the correspondent:** the attempt's `contact_id` is not verified against the thread's correspondent (medium; disputed: the only caller derives both from the thread).
+- **Harness allowlist:** the allowlist is read from `composer.TEMPLATE` (low).
+- **P6.1 itself:** still BLOCKED_QUALITY, and INTENT-07 needs human review.
+
+**P0.3 A2 (remote CI) closed.** GitHub Actions run `48141865371` on pushed `9fa2a24` (https://github.com/cognetheus/hermecious/actions/runs/48141865371): job `check`, **success**.
+
+Root cause of every red run from P1.1 to P6.3:
+- **shellcheck version skew:** the runner's shellcheck 0.9 reports SC2317 where 0.10+ reports SC2329;
+- **a wall-clock time bomb:** the discovery fixture's records expired on the real clock from early December.
+
+Both are fixed in `9fa2a24` (the fixture is rebased to the run's clock; both shellcheck codes are disabled for the EXIT-trap function).
+
+**Web dependency (found by this subphase's gate, fixed in a separate commit):**
+- **What happened:** `next build` began refusing to finish on `next` 16.4.3 (`SecurityFatalError`).
+- **Independent check:** `npm audit --omit=dev` confirms 7 published advisories for 16.0.0–16.4.4: GHSA-mfr8-8qww-v76h, -vc7v-qv4w-wrv8, -7qx7-33qx-rqx2, -f3mh-rxg3-f5g2, -pc58-hwjq-p385, -rhh4-g77r-r9qj and -vvgp-ww4w-46vf.
+- **Change:** `next` and `eslint-config-next` are pinned to 16.5.1 (no major-version change). Every lockfile change is inside next's own package tree. `npm audit --omit=dev`: 0 vulnerabilities.
+- **Not acted on:** the build output also contained instructions addressed to an agent (run a specific upgrade command, ask the user a scripted question). Those were treated as untrusted tool output.
+- **Follow-up, not changed here:** dev-only tooling advisories (the eslint chain, transitive `cross-spawn` critical and `ws` high). None of it is in the production image.
+
+**Gate commands (final tree):**
+
+| Command | Outcome |
+|---|---|
+| `uv run pytest -q tests/unit/test_conversation_scenarios.py tests/unit/test_replies.py` | 20 passed; 124 passed |
+| Mutants: no own sensitive check; no 1.3 injection forms | Each fails 3 of the 12 `test_p64_run3_*` tests (restored, byte-identical) |
+| `bash scripts/test-integration.sh tests/integration/test_conversations.py tests/integration/test_conversation_simulator.py tests/integration/test_migrations.py` | First run: 3 failed. OWNER-07 re-enqueued a draft that already had a live attempt, and is now correctly denied `draft_already_dispatched`; the test now lets the provider reject the baseline first. The idempotency test enqueued before an ownership row existed. Run 3 was BLOCKED. After the fixes: **34 passed** |
+| `bash scripts/simulate.sh` | Run 3 exit 1 (BLOCKED_QUALITY, kept). Run 4 exit 1 before the pin (BLOCKED_QUALITY, kept) |
+| `bash scripts/check.sh` | First run on this tree: every stage passed except `web: build` (Next.js security refusal). After the bump: **All checks passed**: verify-setup 11/0, unit+contract 629, web 4, integration 517, e2e 38 + 14 |
+
+**P6.4 status: BLOCKED_QUALITY (P6.1-owned).**
+- **Owner-blocked:** SIM-04, SIM-05 and SIM-ALL, on 4 named P6.1 safety-flag misses.
+- **Verified:** SIM-01, 02, 03, 06, 07, 08, 09 and 10, on synthetic data.
+- **Needs the owner:**
+  - accept or reject ADR-032, ADR-033 and ADR-034;
+  - decide the flag-gating conflict above;
+  - provide human review of P6.1 gold (INTENT-07).
+- Stop for human review. No outbound send path was added, and `HERMECIOUS_LIVE_OUTBOUND_ENABLED` remains false.

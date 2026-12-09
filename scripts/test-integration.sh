@@ -32,8 +32,14 @@ cleanup() {
 trap cleanup EXIT
 
 echo "Integration project: $project"
+# P6.4: scripts/simulate.sh passes a host report directory and an allowlisted scenario selection.
+extra=()
+if [ -n "${HERMECIOUS_SIM_REPORT_DIR:-}" ]; then
+  extra=(-v "$HERMECIOUS_SIM_REPORT_DIR:/reports" -e HERMECIOUS_SIM_REPORT_DIR=/reports
+         -e "HERMECIOUS_SIM_SCENARIOS=${HERMECIOUS_SIM_SCENARIOS:-}")
+fi
 if [ "$#" -gt 0 ]; then
-  compose run --rm --build api-test python -m pytest -q -p no:cacheprovider "$@"
+  compose run --rm --build ${extra[@]+"${extra[@]}"} api-test python -m pytest -q -p no:cacheprovider "$@"
 else
   compose run --rm --build api-test
 fi

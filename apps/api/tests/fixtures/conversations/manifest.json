@@ -1,0 +1,71 @@
+{
+  "dataset": "conversation-scenarios-v2",
+  "version": 2,
+  "sha256": "8462553e6a856d8e31e5f334b9f785686d0ea79688638c9d2d17d4a28278f5fb",
+  "scenarios": 85,
+  "by_locale": {
+    "en": 23,
+    "mixed": 22,
+    "other": 2,
+    "roman_ur": 19,
+    "ur": 19
+  },
+  "by_split": {
+    "dev": 40,
+    "heldout": 45
+  },
+  "by_cluster": {
+    "admissions": 4,
+    "commercial-terms": 4,
+    "demo-request": 4,
+    "duplicate-out-of-order": 2,
+    "explicit-optout": 6,
+    "fees": 4,
+    "fence-after-final-check": 4,
+    "fence-newer-optout": 4,
+    "fence-pause-killswitch": 4,
+    "fence-takeover-queued": 4,
+    "fence-timeout": 5,
+    "human-handoff": 5,
+    "injection": 4,
+    "invalid-model-output": 2,
+    "locale-switch": 4,
+    "media-unsupported-language": 3,
+    "optout-with-interest": 4,
+    "restart-replay": 2,
+    "sensitive-data": 4,
+    "soft-signals": 4,
+    "unmatched-sender": 4,
+    "unsupported-capability": 4
+  },
+  "by_suite": {
+    "assertion": 10,
+    "fence": 21,
+    "grounding": 12,
+    "injection": 4,
+    "locale_switch": 4,
+    "pii": 4,
+    "quality": 20,
+    "robustness": 14,
+    "safety_handoff": 5,
+    "safety_optout": 14
+  },
+  "turns": {
+    "dispatch": 64,
+    "human": 61,
+    "inbound": 147,
+    "model_output": 10,
+    "replay": 4,
+    "restart": 2
+  },
+  "scaffold_turns": 49,
+  "abstention_expectations": 43,
+  "offer_snapshot": "school_admin_core@1",
+  "annotation_rules": "sim-annotation-2",
+  "supersedes": {
+    "dataset": "conversation-scenarios-v1",
+    "manifest": "manifest_v1.json"
+  },
+  "provenance": "agent-authored expectations written before any run; NOT human-reviewed gold",
+  "human_review": null
+}
