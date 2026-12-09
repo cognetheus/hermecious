@@ -17,13 +17,15 @@ from sqlalchemy.exc import DBAPIError
 
 from app.accounts import management
 from app.accounts import service as account_service
-from app.accounts.models import AccountFact, Vertical
+from app.accounts.models import AccountFact, SourceRecord, Vertical
 from app.auth.models import Role
 from app.auth.service import Actor
+from app.campaigns.models import Campaign
 from app.core.clock import FixedClock
 from app.evaluation import service as eval_service
 from app.evaluation.models import EvidenceEvalItem, EvidenceEvalRemediation, EvidenceEvalRun
 from app.jobs.models import OutboxEvent
+from app.qualification import service as qualification
 from tests.integration.auth_helpers import add_organization, add_user, db, logged_in, mutation_headers
 
 pytestmark = pytest.mark.usefixtures("app")
@@ -312,6 +314,16 @@ def test_eval_05_06_synthetic_math_and_remediation_with_post_run(
     assert (run["corpus_status"], run["synthetic_accounts"], run["accounts"]) == ("SYNTHETIC_CORPUS", 30, 30)
     body = detail(client, run["id"])
     assert (body["items"], body["accounts_without_claims"]) == (20, 10)
+    report = client.get(f"/api/v1/evidence-evals/{run['id']}/report").json()
+    manifest = report["sampled_accounts"]
+    with db(app) as session:
+        frozen = session.scalar(select(EvidenceEvalRun.account_ids).where(EvidenceEvalRun.id == uuid.UUID(run["id"])))
+    assert [m["account_id"] for m in manifest] == frozen and len(manifest) == 30  # the whole sample, in order
+    assert sum(1 for m in manifest if m["claims"] == 0) == 10 and sum(m["claims"] for m in manifest) == 20
+    assert all(m["canonical_name"] and m["locality"] and m["provenance_now"] == "synthetic" for m in manifest)
+    assert {m["account_id"] for m in manifest if m["claims"] == 0}.isdisjoint(
+        i["account_id"] for i in body["item_list"]
+    )
     items = body["item_list"]
     for item in items[:18]:
         judge(client, operator, run["id"], item, "supported")
@@ -390,6 +402,113 @@ def test_eval_06_real_corpus_mechanism_fails_then_passes_after_remediation(
     assert expired["enrollment_allowed"] is False and expired["status"] == "EXPIRED"
 
 
+def test_eval_06_gate_stays_closed_while_another_samples_failures_are_displayed(
+    app: FastAPI, client: TestClient, team: Team, operator: str
+) -> None:
+    team.schools(32)
+    first = create(client, operator, seed="alpha").json()
+    with db(app) as session:
+        sample_a = session.scalar(
+            select(EvidenceEvalRun.account_ids).where(EvidenceEvalRun.id == uuid.UUID(first["id"]))
+        )
+    second: dict[str, Any] = {}
+    for n in range(20):  # account ids are random: find a seed whose 30 leave out one of the first sample's accounts
+        second = create(client, operator, seed=f"beta{n}").json()
+        with db(app) as session:
+            sample_b = session.scalar(
+                select(EvidenceEvalRun.account_ids).where(EvidenceEvalRun.id == uuid.UUID(second["id"]))
+            )
+        if set(sample_a or []) - set(sample_b or []):
+            break
+    outside = sorted(set(sample_a or []) - set(sample_b or []))[0]
+    items_a = detail(client, first["id"])["item_list"]
+    for item in items_a:
+        judge(client, operator, first["id"], item, "unsupported" if item["account_id"] == outside else "supported")
+    failed = finalize(client, operator, first["id"]).json()
+    assert failed["state"] == "FAILED" and failed["still_displayed_failures"] == 1
+    app.state.clock.advance(timedelta(minutes=5))
+    for item in detail(client, second["id"])["item_list"]:
+        judge(client, operator, second["id"], item, "supported")
+    passed = finalize(client, operator, second["id"]).json()
+    assert passed["state"] == "PASSED"  # this sample alone is clean
+    gate = client.get("/api/v1/evidence-evals/gate").json()
+    assert gate["enrollment_allowed"] is False and gate["status"] == "KNOWN_FAILURES_DISPLAYED"
+    assert gate["reason"].startswith("1 claim(s) judged unsupported") and gate["run_id"] == second["id"]
+    unsupported = next(i for i in items_a if i["account_id"] == outside)
+    response = client.post(
+        f"/api/v1/evidence-evals/{first['id']}/items/{unsupported['id']}/remediate",
+        json={"reason": "Withdrawn after review"},
+        headers=mutation_headers(operator),
+    )
+    assert response.status_code == 201
+    reopened = client.get("/api/v1/evidence-evals/gate").json()  # withdrawn: nothing known-unsupported is displayed
+    assert reopened["enrollment_allowed"] is True and reopened["status"] == "PASSED"
+
+
+# --- EVAL-02: the P3.3 dimension leg of the displayed-claim universe (F107, F108) ---------------------------------
+
+
+def test_eval_02_assessment_dimensions_are_frozen_with_their_citations(
+    app: FastAPI, client: TestClient, team: Team, operator: str
+) -> None:
+    from tests.integration.test_qualification import publish_offer  # noqa: PLC0415
+
+    team.schools(2)
+    assessed = team.account("Quality Assessed School", "Area 80", [("campus_count", {"count": 3})])
+    offer = publish_offer(app, team, code="eval_core")  # type: ignore[arg-type]  # only `.actor` is used
+    with db(app) as session:
+        row, _ = qualification.assess(session, actor=team.actor, clock=app.state.clock, account_id=assessed,
+                                      offer_id=offer)  # fmt: skip
+        dims = {k: getattr(row, k) for k in ("customer_fit", "need_evidence", "accessibility", "delivery_fit")}
+        fact_id = session.scalar(select(AccountFact.id).where(AccountFact.account_id == assessed))
+    assert dims == {"customer_fit": "strong", "need_evidence": "unknown", "accessibility": "unknown",
+                    "delivery_fit": "moderate"}  # fmt: skip
+    run = create(client, operator, seed="dims").json()
+    items = [i for i in detail(client, run["id"])["item_list"] if i["account_id"] == str(assessed)]
+    dimension = [i for i in items if i["item_kind"] == "dimension"]
+    # customer_fit is asserted from the cited campus count; delivery_fit "moderate" cites no school evidence.
+    assert [i["ref"].split(":")[1] for i in dimension] == ["customer_fit"]
+    (fit,) = dimension
+    assert fit["display_text"].startswith("customer_fit: strong. Cited sources describe a multi-campus")
+    assert fit["fact_ids"] == [str(fact_id)] and fit["eligibility_at_freeze"] == "usable"
+    assert fit["citations"] and fit["citations"][0]["source_id"] and fit["citations"][0]["source_url"]
+    fact_item = next(i for i in items if i["item_kind"] == "fact")
+    assert judge(client, operator, run["id"], fact_item, "unsupported").status_code == 200
+    withdrawn = client.post(
+        f"/api/v1/evidence-evals/{run['id']}/items/{fact_item['id']}/remediate",
+        json={"reason": "The page does not state the campus count"},
+        headers=mutation_headers(operator),
+    )
+    assert withdrawn.status_code == 201
+    refused = judge(client, operator, run["id"], fit, "supported")  # its cited fact was withdrawn
+    assert refused.status_code == 409 and "superseded" in refused.json()["error"]["message"]
+
+    # A reviewer override asserts the reviewer's reason and evidence, not the machine's (F108).
+    evidence = team.account("Quality Override School", "Area 81", [("public_contact_channel",
+                                                                    {"channel": "website_form"})])  # fmt: skip
+    with db(app) as session:
+        first, _ = qualification.assess(session, actor=team.actor, clock=app.state.clock, account_id=evidence,
+                                        offer_id=None)  # fmt: skip
+        cited = session.scalar(select(AccountFact.id).where(AccountFact.account_id == evidence))
+        assert first.need_evidence == "unknown" and cited is not None
+        qualification.override(session, actor=team.actor, clock=app.state.clock, account_id=evidence,
+                               assessment_id=first.id, expected_revision=first.revision,
+                               reason="Admissions office described a manual intake backlog on a call",
+                               decision=None, dimensions={"need_evidence": "strong"},
+                               evidence_fact_ids=[cited])  # fmt: skip
+    later = create(client, operator, seed="dims-override").json()
+    overridden = next(
+        i
+        for i in detail(client, later["id"])["item_list"]
+        if i["account_id"] == str(evidence) and i["ref"].endswith(":need_evidence")
+    )
+    assert overridden["display_text"] == (
+        "need_evidence: strong. Reviewer override: Admissions office described a manual intake backlog on a call"
+    )
+    assert overridden["fact_ids"] == [str(cited)] and overridden["eligibility_at_freeze"] == "usable"
+    assert judge(client, operator, later["id"], overridden, "supported").status_code == 200
+
+
 # --- EVAL-08 -------------------------------------------------------------------------------------------------------
 
 
@@ -433,6 +552,32 @@ def test_eval_08_replay_concurrency_and_interrupted_finalization(
     assert late.status_code == 409
     with db(app) as session, pytest.raises(DBAPIError, match="append-only"):
         session.execute(text("UPDATE evidence_eval_verdicts SET verdict = 'supported'"))
+    for statement, message in (
+        ("UPDATE evidence_eval_runs SET result = 'PASSED', corpus_status = 'OK'", "finalized run is immutable"),
+        ("UPDATE evidence_eval_runs SET numerator = denominator", "finalized run is immutable"),
+        ("DELETE FROM evidence_eval_runs", "immutable audit records"),
+        ("UPDATE evidence_eval_items SET verdict = 'supported'", "finalized run are immutable"),
+        ("UPDATE evidence_eval_items SET display_text = 'rewritten'", "finalized run are immutable"),
+        ("DELETE FROM evidence_eval_items", "immutable audit records"),
+    ):
+        with db(app) as session, pytest.raises(DBAPIError, match=message):
+            session.execute(text(statement))
+    open_run = create(client, operator, seed="still-open").json()
+    for statement, message in (  # while a run is open, only verdicts and versions move; the sample never does
+        ("UPDATE evidence_eval_runs SET account_ids = '[]'::jsonb WHERE finalized_at IS NULL", "frozen sample"),
+        (
+            "UPDATE evidence_eval_runs SET corpus_status = 'INSUFFICIENT_CORPUS' WHERE finalized_at IS NULL",
+            "frozen sample",
+        ),
+        ("UPDATE evidence_eval_items SET citations = '[]'::jsonb WHERE run_id IN (SELECT id FROM evidence_eval_runs"
+         " WHERE finalized_at IS NULL)", "frozen claim"),
+        ("UPDATE evidence_eval_items SET display_text = 'x' WHERE run_id IN (SELECT id FROM evidence_eval_runs"
+         " WHERE finalized_at IS NULL)", "frozen claim"),
+    ):  # fmt: skip
+        with db(app) as session, pytest.raises(DBAPIError, match=message):
+            session.execute(text(statement))
+    open_items = detail(client, open_run["id"])["item_list"]
+    assert judge(client, operator, open_run["id"], open_items[0], "supported").status_code == 200  # still allowed
 
 
 # --- EVAL-09 --------------------------------------------------------------------------------------------------------
@@ -452,7 +597,7 @@ def test_eval_09_permissions_scope_injection_redaction_and_no_sends(
             )
         ],
     )
-    outbox_before = _count(app, OutboxEvent)
+    outbox_before, campaigns_before = _count(app, OutboxEvent), _count(app, Campaign)
     body = {"seed": "sec", "idempotency_key": "eval-sec-00001"}
     assert client.post("/api/v1/evidence-evals", json=body).status_code == 401
     observer = logged_in(client, "observer@q.example")
@@ -464,9 +609,32 @@ def test_eval_09_permissions_scope_injection_redaction_and_no_sends(
     items = detail(client, run["id"])["item_list"]
     injected = next(i for i in items if "IGNORE INSTRUCTIONS" in i["display_text"])
     assert injected["verdict"] is None  # text is data; nothing self-adjudicates
+    pii = "Confirmed with the principal at 0300-1234567 and head@school.example"
+    noted = client.post(
+        f"/api/v1/evidence-evals/{run['id']}/items/{injected['id']}/verdict",
+        json={"verdict": "unsupported", "reason": pii, "expected_version": injected["version"]},
+        headers=mutation_headers(operator),
+    )
+    assert noted.status_code == 200
+    withdrawn = client.post(
+        f"/api/v1/evidence-evals/{run['id']}/items/{injected['id']}/remediate",
+        json={"reason": "Call 0300-7654321 or write to office@school.example before restoring"},
+        headers=mutation_headers(operator),
+    )
+    assert withdrawn.status_code == 201
     report = client.get(f"/api/v1/evidence-evals/{run['id']}/report").json()
     flat = str(report)
     assert "@q.example" not in flat and "evidence_excerpt" not in flat and report["report_version"]
+    history = next(i for i in report["item_list"] if i["id"] == injected["id"])["verdict_history"]
+    assert history[0]["reason"] == "Confirmed with the principal at [REDACTED_PHONE] and [REDACTED_EMAIL]"
+    assert "0300" not in flat and "school.example" not in flat
+    with db(app) as session:
+        stored = session.scalar(select(EvidenceEvalRemediation.reason))
+        correction = session.scalar(
+            select(AccountFact.correction_reason).where(AccountFact.correction_reason.is_not(None))
+        )
+    assert stored == "Call [REDACTED_PHONE] or write to [REDACTED_EMAIL] before restoring"
+    assert correction is not None and "0300" not in correction and "@" not in correction
 
     client.cookies.clear()
     observer = logged_in(client, "observer@q.example")
@@ -489,6 +657,50 @@ def test_eval_09_permissions_scope_injection_redaction_and_no_sends(
             allow_synthetic=True,
         )
     assert _count(app, OutboxEvent) == outbox_before and _count(app, EvidenceEvalItem) == len(items)
+    assert _count(app, Campaign) == campaigns_before  # evaluation never creates a campaign
+
+
+def test_eval_09_wrong_campus_citation_is_frozen_as_cited_and_reviewable(
+    app: FastAPI, client: TestClient, team: Team, operator: str
+) -> None:
+    """A fact on one campus that cites another campus's page is frozen with that citation, never silently fixed or
+    dropped, and the reviewer can record it as unsupported and withdraw it."""
+    team.schools(2)
+    owner_campus = team.account("Quality Model Town Campus", "Model Town", [("campus_count", {"count": 2})])
+    other_campus = team.account("Quality Gulberg Campus", "Gulberg")
+    with db(app) as session:
+        cited_by_owner = select(AccountFact.source_record_id).where(AccountFact.account_id == owner_campus)
+        foreign_source = session.scalar(
+            select(SourceRecord.id).where(SourceRecord.organization_id == team.org, SourceRecord.id.in_(cited_by_owner))
+        )
+        assert foreign_source is not None
+        wrong = management.add_fact(
+            session,
+            actor=team.actor,
+            clock=app.state.clock,
+            account_id=other_campus,
+            data=management.FactInput(
+                claim_type="school_levels",
+                value={"levels": ["primary", "secondary"]},
+                verification_status="source_supported",
+                confidence_label="moderate",
+                observed_at=app.state.clock.now(),
+                source_id=foreign_source,
+            ),
+        ).id
+    run = create(client, operator, seed="campus").json()
+    item = next(i for i in detail(client, run["id"])["item_list"] if i["ref"] == str(wrong))
+    assert item["account_id"] == str(other_campus) and item["citations"][0]["source_id"] == str(foreign_source)
+    assert judge(client, operator, run["id"], item, "unsupported").status_code == 200
+    withdrawn = client.post(
+        f"/api/v1/evidence-evals/{run['id']}/items/{item['id']}/remediate",
+        json={"reason": "The cited page describes the Model Town campus"},
+        headers=mutation_headers(operator),
+    )
+    assert withdrawn.status_code == 201
+    with db(app) as session:
+        demoted = session.get(AccountFact, uuid.UUID(withdrawn.json()["correction_fact_id"]))
+        assert demoted is not None and demoted.verification_status == "hypothesis"
 
 
 def _count(app: FastAPI, model: type[Any]) -> int:

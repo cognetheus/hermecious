@@ -35,6 +35,17 @@ export type EvalRun = {
   created_at: string;
   finalized_at: string | null;
   item_list?: EvalItem[];
+  // The frozen sample's membership (detail and report only), including accounts with no displayed claim.
+  sampled_accounts?: SampledAccount[];
 };
 
-export type Gate = { enrollment_allowed: boolean; status: string; reason: string };
+export type SampledAccount = {
+  account_id: string;
+  canonical_name: string | null;
+  locality: string | null;
+  provenance_now: "real" | "synthetic" | "unsourced" | null;
+  claims: number;
+};
+
+// status: BLOCKED, FAILED, PASSED, EXPIRED (older than 90 days) or KNOWN_FAILURES_DISPLAYED.
+export type Gate = { enrollment_allowed: boolean; status: string; reason: string; run_id?: string };

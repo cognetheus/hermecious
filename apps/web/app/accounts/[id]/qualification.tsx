@@ -1,11 +1,39 @@
-import { karachiTime } from "../../../lib/accounts";
+import { describeValue, type Fact, karachiTime, verificationLabel } from "../../../lib/accounts";
 import { apiGet } from "../../../lib/api";
 import { type AssessmentsResponse, DECISION_LABELS, DIMENSION_LABELS } from "../../../lib/qualification";
 import { AssessForm, OverrideForm } from "./qualification-actions";
 
 type OfferSummary = { id: string; code: string; status: string; published_revision: number | null };
 
-export default async function QualificationPanel({ accountId, canEdit }: { accountId: string; canEdit: boolean }) {
+// The facts behind a judgement, resolved against the account's own facts (current and corrected) already loaded.
+export function CitedFacts({ ids, facts, label }: { ids: string[]; facts: Fact[]; label: string }) {
+  if (ids.length === 0) return null;
+  return (
+    <ul aria-label={label}>
+      {ids.map((id) => {
+        const fact = facts.find((f) => f.id === id);
+        if (!fact) return <li key={id}>fact {id}</li>;
+        return (
+          <li key={id}>
+            {fact.claim_type}: {describeValue(fact.value)} ({verificationLabel(fact)}
+            {fact.is_current ? "" : ", since corrected"})
+            {fact.source ? `; source ${fact.source.provider}, observed ${karachiTime(fact.source.observed_at)}` : "; no source"}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+export default async function QualificationPanel({
+  accountId,
+  canEdit,
+  facts,
+}: {
+  accountId: string;
+  canEdit: boolean;
+  facts: Fact[];
+}) {
   const [assessments, offers] = await Promise.all([
     apiGet<AssessmentsResponse>(`/api/v1/accounts/${accountId}/assessments`),
     apiGet<{ offers: OfferSummary[] }>("/api/v1/offers"),
@@ -42,6 +70,7 @@ export default async function QualificationPanel({ accountId, canEdit }: { accou
           {latest.blocking.length > 0 ? (
             <p>Not a contact candidate yet because: {latest.blocking.join("; ")}.</p>
           ) : null}
+          <CitedFacts ids={latest.decision_fact_ids} facts={facts} label="Decision citations" />
           {(Object.keys(DIMENSION_LABELS) as (keyof typeof DIMENSION_LABELS)[]).map((key) => {
             const dim = latest.dimensions[key];
             return (
@@ -51,7 +80,11 @@ export default async function QualificationPanel({ accountId, canEdit }: { accou
                   {dim.value !== dim.machine_value ? ` (reviewer; rubric said ${dim.machine_value})` : ""}
                 </h3>
                 <p>{dim.reason}</p>
-                {dim.fact_ids.length > 0 ? <p>Cited facts: {dim.fact_ids.length}</p> : <p>No cited facts.</p>}
+                {dim.fact_ids.length > 0 ? (
+                  <CitedFacts ids={dim.fact_ids} facts={facts} label={`Citations for ${DIMENSION_LABELS[key]}`} />
+                ) : (
+                  <p>No cited facts.</p>
+                )}
               </article>
             );
           })}

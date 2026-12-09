@@ -34,7 +34,7 @@ def operator(client: TestClient, org: Org) -> str:
     return logged_in(client, "operator@r.example")
 
 
-def publish_offer(app: FastAPI, org: Org, code: str = "school_admin_core") -> uuid.UUID:
+def publish_offer(app: FastAPI, org: Org, code: str = "school_admin_core", vertical_slug: str = "schools") -> uuid.UUID:
     """A real P1.3 offer with two sales-approved, evidenced capabilities, published by the owner."""
     evidence = schemas.EvidenceReference(ref="internal-demo:admissions-2026-10", type="internal-demo",
                                          recorded_at=datetime(2026, 10, 1, tzinfo=UTC),
@@ -55,8 +55,12 @@ def publish_offer(app: FastAPI, org: Org, code: str = "school_admin_core") -> uu
         evidence_references=[evidence],
     )
     with db(app) as session:
-        vertical = session.scalar(select(Vertical.id).where(Vertical.slug == "schools"))
-        assert vertical is not None
+        vertical = session.scalar(select(Vertical.id).where(Vertical.slug == vertical_slug))
+        if vertical is None:  # another vertical, so an offer can be published for the wrong one
+            row = Vertical(slug=vertical_slug, name=vertical_slug.replace("_", " ").title(), status="active")
+            session.add(row)
+            session.commit()
+            vertical = row.id
         offer = offer_service.create_offer(session, actor=org.actor, clock=app.state.clock, vertical_id=vertical,
                                            code=code, audience="Independent schools in Lahore")  # fmt: skip
         offer_service.create_revision(session, actor=org.actor, clock=app.state.clock, offer_id=offer.id,
@@ -99,6 +103,25 @@ def _tables(app: FastAPI) -> list[str]:
         return sorted(session.scalars(text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")))
 
 
+# Assessing writes only these. Everything else (campaigns, outreach plans, permissions, drafts, messages, sends,
+# dispatch attempts, jobs and outbox events, i.e. task schedules and reminders) must keep its exact row count.
+QUALIFICATION_WRITES = frozenset({"assessments", "school_signal_snapshots", "action_audits"})
+
+
+def _row_counts(app: FastAPI) -> dict[str, int]:
+    with db(app) as session:
+        # Table names come from the pg_tables catalog, never from input.
+        return {t: int(session.scalar(text(f'SELECT count(*) FROM "{t}"')) or 0) for t in _tables(app)}  # noqa: S608
+
+
+def assert_only_qualification_rows_changed(before: dict[str, int], after: dict[str, int]) -> None:
+    assert after.keys() == before.keys()  # no table appears or disappears
+    changed = {t for t in before if before[t] != after[t]}
+    assert changed <= QUALIFICATION_WRITES, changed
+    for table in ("jobs", "outbox_events", "campaign_accounts", "contact_permissions", "drafts"):
+        assert table in before and after[table] == before[table], table
+
+
 # --- QUALIFY-01 / 03 ------------------------------------------------------------------------------------------
 
 
@@ -108,6 +131,7 @@ def test_qualify_01_03_four_dimensions_with_versions_and_contact_now_is_priority
     account = contact_ready(app, client, org, operator)
     offer = publish_offer(app, org)
     tables_before = _tables(app)
+    counts_before = _row_counts(app)
     created = assess(client, operator, account, offer)
     assert created.status_code == 201, created.text
     body = created.json()
@@ -122,12 +146,17 @@ def test_qualify_01_03_four_dimensions_with_versions_and_contact_now_is_priority
     assert all(body["dimensions"][k]["fact_ids"] for k in ("customer_fit", "need_evidence", "accessibility"))
     (row,) = rows(app, account)
     assert (row.rubric_version, row.origin, row.revision, row.decision) == (
-        "school-qualification-1.0", "rubric", 1, "contact_now")  # fmt: skip
+        "school-qualification-1.1", "rubric", 1, "contact_now")  # fmt: skip
     assert row.offer_id == offer and row.offer_revision_id is not None and row.capability_version == "caps-2026-10"
     assert row.signal_snapshot_id is not None
     again = assess(client, operator, account, offer)
     assert (again.status_code, again.json()["id"]) == (200, body["id"])
     assert _tables(app) == tables_before  # no campaign, outreach, permission, message or task tables or rows
+    assert_only_qualification_rows_changed(counts_before, _row_counts(app))
+    head = client.get(f"/api/v1/accounts/{account}/assessments").json()["latest"]
+    overridden = override(client, operator, account, head, decision="investigate")
+    assert overridden.status_code == 201
+    assert_only_qualification_rows_changed(counts_before, _row_counts(app))  # an override schedules nothing either
     # P4.1 later adds campaign *planning* tables; assessment must never create rows there, and no messaging,
     # outreach or permission tables exist at all.
     assert not [
@@ -166,19 +195,36 @@ def test_qualify_04_05_exclude_and_nurture_need_documented_evidence(
 ) -> None:
     account = contact_ready(app, client, org, operator)
     offer = publish_offer(app, org)
+    assert assess(client, operator, account, offer).json()["decision"] == "contact_now"  # nothing else blocks it
+    deferral = {"reason": "asked_to_reconnect_later", "until": "2027-03-01"}
+    guess = _manual_fact(app, org, account, "review_deferral", deferral, status="hypothesis")
+    guessed_deferral = assess(client, operator, account, offer).json()
+    # A guessed deferral is not a documented one (never nurture), but it is checked before prioritising.
+    assert guessed_deferral["decision"] == "investigate"  # a guess is not a deferral, and not ignorable either
+    assert guessed_deferral["blocking"] == ["an unverified possible deferral needs checking"]
+    assert guessed_deferral["questions"][0].startswith("Has the school asked to be contacted later")
+    assert guessed_deferral["decision_fact_ids"] == []
+    assert rows(app, account)[-1].decision == "investigate"
     guessed = _manual_fact(app, org, account, "hard_disqualifier", {"reason": "school_closed"}, status="hypothesis")
     assert assess(client, operator, account, offer).json()["decision"] == "investigate"
-    deferral = {"reason": "asked_to_reconnect_later", "until": "2027-03-01"}
-    _manual_fact(app, org, account, "review_deferral", deferral, status="hypothesis")
-    assert assess(client, operator, account, offer).json()["decision"] == "investigate"  # a guess is not a deferral
-    _manual_fact(app, org, account, "review_deferral", deferral)
+    documented = _manual_fact(app, org, account, "review_deferral", deferral)
+    counts_before = _row_counts(app)
     nurture = assess(client, operator, account, offer).json()
     assert nurture["decision"] == "nurture" and "No reminder is scheduled" in nurture["decision_text"]
-    _manual_fact(app, org, account, "hard_disqualifier", {"reason": "school_closed"})
+    assert nurture["decision_fact_ids"] == [str(documented)]  # the documented deferral is cited, not the guess
+    assert_only_qualification_rows_changed(counts_before, _row_counts(app))  # no reminder, job or outbox event
+    hard = _manual_fact(app, org, account, "hard_disqualifier", {"reason": "school_closed"})
     excluded = assess(client, operator, account, offer).json()
-    assert excluded["decision"] == "exclude"
-    assert [r.decision for r in rows(app, account)] == ["investigate", "investigate", "nurture", "exclude"]
-    assert guessed
+    assert excluded["decision"] == "exclude" and excluded["decision_fact_ids"] == [str(hard)]
+    assert [r.decision for r in rows(app, account)] == [
+        "contact_now",
+        "investigate",
+        "investigate",
+        "nurture",
+        "exclude",
+    ]
+    assert rows(app, account)[-1].explanation_json["decision_fact_ids"] == [str(hard)]
+    assert guessed and guess
 
 
 # --- QUALIFY-06 ------------------------------------------------------------------------------------------------
@@ -191,7 +237,8 @@ def test_qualify_06_unpublished_or_missing_offer_is_never_strong_delivery(
     none = assess(client, operator, account).json()
     assert none["dimensions"]["delivery_fit"]["value"] == "unknown" and none["decision"] == "investigate"
     offer = publish_offer(app, org)
-    assert assess(client, operator, account, offer).json()["decision"] == "contact_now"
+    published = assess(client, operator, account, offer).json()
+    assert published["decision"] == "contact_now"
     with db(app) as session:
         from app.offers.models import Offer  # noqa: PLC0415
 
@@ -199,9 +246,89 @@ def test_qualify_06_unpublished_or_missing_offer_is_never_strong_delivery(
         assert current is not None
         offer_service.archive(session, actor=org.actor, clock=app.state.clock, offer_id=offer,
                               expected_version=current.version)  # fmt: skip
+    state = client.get(f"/api/v1/accounts/{account}/assessments").json()
+    assert state["needs_reassessment"] is True and state["latest"]["id"] == published["id"]  # flagged, not rewritten
+    # An override cannot restore strong delivery for an offer that is no longer published (QUALIFY-06).
+    demoted = override(client, operator, account, state["latest"], dimensions={"delivery_fit": "moderate"})
+    assert demoted.status_code == 201
+    refused = override(client, operator, account, demoted.json(), dimensions={"delivery_fit": "strong"})
+    assert refused.status_code == 409 and "cannot be strong" in refused.json()["error"]["message"]
+    assert len(rows(app, account)) == 3  # the refusal wrote nothing
     archived = assess(client, operator, account, offer).json()
     assert archived["dimensions"]["delivery_fit"]["value"] == "weak" and archived["decision"] == "investigate"
     assert archived["capability_version"] is None
+    stored = rows(app, account)
+    assert [r.origin for r in stored] == ["rubric", "rubric", "override", "rubric"]
+    assert [r.decision for r in stored] == ["investigate", "contact_now", "contact_now", "investigate"]
+    assert [r.delivery_fit for r in stored] == ["unknown", "strong", "moderate", "weak"]
+    assert stored[1].offer_revision_id is not None and stored[1].capability_version == "caps-2026-10"
+    assert (stored[-1].offer_id, stored[-1].offer_revision_id, stored[-1].capability_version) == (offer, None, None)
+    assert client.get(f"/api/v1/accounts/{account}/assessments").json()["needs_reassessment"] is False
+
+
+def test_qualify_06_override_cannot_make_delivery_strong_for_another_verticals_offer(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:
+    account = contact_ready(app, client, org, operator)
+    other = publish_offer(app, org, code="clinic_admin_core", vertical_slug="clinics_test")
+    body = assess(client, operator, account, other).json()
+    assert body["dimensions"]["delivery_fit"]["value"] == "weak" and body["offer_revision_id"] is not None
+    refused = override(client, operator, account, body, dimensions={"delivery_fit": "strong"})
+    assert refused.status_code == 409
+    assert [r.delivery_fit for r in rows(app, account)] == ["weak"]
+    allowed = override(client, operator, account, body, dimensions={"delivery_fit": "moderate"})
+    assert allowed.status_code == 201  # other dimension changes stay possible
+
+
+def test_qualify_07_identity_change_needs_reassessment(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:
+    """A rename, a move or a swapped listing link (same count) makes the latest assessment stale (spec step 4)."""
+    from app.discovery.models import DiscoveryCandidate  # noqa: PLC0415
+    from app.resolution.models import CandidateAccountLink  # noqa: PLC0415
+
+    account = contact_ready(app, client, org, operator)
+    offer = publish_offer(app, org)
+    with db(app) as session:
+        first, second = list(session.scalars(select(DiscoveryCandidate.id).where(
+            DiscoveryCandidate.organization_id == org.id).order_by(DiscoveryCandidate.id).limit(2)))  # fmt: skip
+        session.add(CandidateAccountLink(organization_id=org.id, candidate_id=first, account_id=account,
+                                         linked_by=org.owner, linked_at=app.state.clock.now()))  # fmt: skip
+        session.commit()
+
+    def state() -> dict[str, Any]:
+        result: dict[str, Any] = client.get(f"/api/v1/accounts/{account}/assessments").json()
+        return result
+
+    assessed = assess(client, operator, account, offer).json()
+    assert state()["needs_reassessment"] is False
+    with db(app) as session:  # P2.3 undo of one listing plus confirmation of another: the count stays 1
+        link = session.scalar(select(CandidateAccountLink).where(CandidateAccountLink.account_id == account))
+        assert link is not None
+        link.unlinked_at, link.unlinked_by = app.state.clock.now(), org.owner
+        session.flush()
+        session.add(CandidateAccountLink(organization_id=org.id, candidate_id=second, account_id=account,
+                                         linked_by=org.owner, linked_at=app.state.clock.now()))  # fmt: skip
+        session.commit()
+    assert state()["needs_reassessment"] is True
+    relinked = assess(client, operator, account, offer).json()
+    assert relinked["revision"] == assessed["revision"] + 1 and state()["needs_reassessment"] is False
+
+    version = client.get(f"/api/v1/accounts/{account}").json()["version"]
+    renamed = client.patch(f"/api/v1/accounts/{account}", json={"expected_version": version,
+                           "canonical_name": "Crescent Valley School (Synthetic)"},
+                           headers=mutation_headers(operator))  # fmt: skip
+    assert renamed.status_code == 200, renamed.text
+    assert state()["needs_reassessment"] is True
+    again = assess(client, operator, account, offer).json()
+    assert again["revision"] == relinked["revision"] + 1 and state()["needs_reassessment"] is False
+    moved = client.patch(f"/api/v1/accounts/{account}", json={"expected_version": renamed.json()["version"],
+                         "locality": "Gulberg"}, headers=mutation_headers(operator))  # fmt: skip
+    assert moved.status_code == 200, moved.text
+    assert state()["needs_reassessment"] is True
+    history = state()["history"]
+    assert [h["revision"] for h in history] == [3, 2, 1]  # every earlier revision is kept
+    assert [r.id for r in rows(app, account)][0] == uuid.UUID(assessed["id"])
 
 
 # --- QUALIFY-07 ------------------------------------------------------------------------------------------------

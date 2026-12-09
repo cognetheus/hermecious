@@ -25,8 +25,10 @@ export default async function QualityPage() {
       </p>
       <p>
         An evaluation freezes up to 30 distinct accounts and every claim they display as fact. A person judges each
-        claim against its cited source. The gate opens only when 30 real accounts reach at least 90% supported and no
-        failed claim is still displayed. Synthetic or smaller samples never open it.
+        claim against its cited source. The gate opens only when the latest finalized evaluation of 30 real accounts
+        reaches at least 90% supported with no failed claim still displayed, and no claim judged unsupported in any
+        finalized evaluation is still displayed as fact. It closes again 90 days after that evaluation was finalized
+        (EXPIRED): repeat the audit. Synthetic or smaller samples never open it.
       </p>
       {me.role !== "observer" ? <NewEvaluation /> : null}
       {runs.body.items.length === 0 ? (

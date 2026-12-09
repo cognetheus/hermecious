@@ -116,7 +116,7 @@ export default async function AccountPage({ params }: { params: Promise<{ id: st
 
       <SchoolSignalsSection accountId={account.id} canEdit={canEdit} />
 
-      <QualificationPanel accountId={account.id} canEdit={canEdit} />
+      <QualificationPanel accountId={account.id} canEdit={canEdit} facts={account.facts} />
 
       {canEdit ? <EvidenceForm accountId={account.id} sources={sources} /> : null}
 

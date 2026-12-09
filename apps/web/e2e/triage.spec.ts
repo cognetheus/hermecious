@@ -10,6 +10,9 @@ test.describe.configure({ mode: "serial" });
 const SCHOOL = "Crescent Valley Grammar School (Synthetic)";
 const CONTACT_NOW = "Research priority: contact candidate — channel eligibility not checked.";
 const OFFER = `school_core_${RUN.toLowerCase().replace(/[^a-z0-9_]/g, "")}`;
+// QUALIFY-10 evidence screenshots (spec step 8). Outside Playwright's test-results/, which the after-restart pass
+// wipes; gitignored. Synthetic data only.
+const SHOT = (name: string) => `playwright-report/screenshots/${name}`;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- untyped JSON from the API under test
 async function call(page: Page, method: string, path: string, body?: unknown): Promise<{ status: number; data: any }> {
@@ -84,6 +87,11 @@ test("QUALIFY-10 operator assesses with cited evidence, sees a research priority
   await expect(page.getByRole("button", { name: /send|enrol|enroll|message|campaign/i })).toHaveCount(0);
   await expect(panel.getByText(/\d+\s*%/)).toHaveCount(0);
   await expect(panel.getByText(/probability/i)).toHaveCount(1); // only the "no score or probability" disclaimer
+  // Each dimension lists the facts it cites (not just a count), so a reviewer can check the evidence.
+  const fitCitations = panel.getByRole("list", { name: "Citations for Customer fit" });
+  await expect(fitCitations.getByRole("listitem").first()).toContainText("Source-supported");
+  await expect(panel.getByRole("list", { name: "Citations for Delivery fit" }).getByRole("listitem").first()).toContainText("public_workflow_signal");
+  await panel.screenshot({ path: SHOT("qualify-10-contact-now.png") });
 
   const form = panel.getByRole("form", { name: "Override assessment" });
   await form.getByLabel("Decision", { exact: true }).selectOption("investigate");
@@ -92,6 +100,7 @@ test("QUALIFY-10 operator assesses with cited evidence, sees a research priority
   await expect(panel.getByText("Reviewer override (machine said: contact now). Reason: Principal is on leave this term; confirm the decision maker first")).toBeVisible();
   await expect(panel.getByRole("list", { name: "Assessment history" }).getByRole("listitem")).toHaveCount(2);
   await expect(page.getByText("account.assessment_overridden", { exact: false })).toBeVisible();
+  await panel.screenshot({ path: SHOT("qualify-10-after-override.png") });
 });
 
 test("QUALIFY-10 observer reads the assessment without controls", async ({ page }) => {

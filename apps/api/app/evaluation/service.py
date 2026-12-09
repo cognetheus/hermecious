@@ -42,6 +42,7 @@ from app.auth.dependencies import Capability
 from app.auth.service import Actor
 from app.core.clock import Clock
 from app.core.errors import Conflict, InvalidRequest, NotFound
+from app.core.logging import scrub_text
 from app.evaluation.models import EvidenceEvalItem, EvidenceEvalRemediation, EvidenceEvalRun, EvidenceEvalVerdict
 from app.qualification.models import Assessment
 from app.research.service import associated_sources
@@ -191,13 +192,18 @@ def displayed_claims(db: Session, org: uuid.UUID, account_id: uuid.UUID, now: da
                 continue
             explanation = assessment.explanation_json["dimensions"][dim]
             ids = explanation.get("fact_ids", [])
+            reason = explanation["reason"]
+            if assessment.origin == "override" and dim in assessment.changed_fields:
+                # A reviewer set this value: it asserts the reviewer's reason and cited evidence, not the machine's.
+                ids = list(assessment.override_evidence_ids)
+                reason = f"Reviewer override: {assessment.override_reason}"
             if dim == "delivery_fit" and not ids:
                 continue  # judged against the published offer, not school evidence: nothing to audit here
             items.append(
                 {
                     "item_kind": "dimension",
                     "ref": f"{assessment.id}:{dim}",
-                    "display_text": f"{dim}: {value}. {explanation['reason']}",
+                    "display_text": f"{dim}: {value}. {reason}",
                     "fact_ids": ids,
                     "citations": [_citation(by_id[i][1]) for i in ids if i in by_id],
                     "eligibility": eligibility_of(ids, False) if ids else "unverifiable",
@@ -413,6 +419,14 @@ def current_eligibility(db: Session, org: uuid.UUID, item: EvidenceEvalItem, now
     return "usable" if states == {"usable"} else sorted(states - {"usable"})[0]
 
 
+def _clean(reason: str, limit: int) -> str:
+    """Free text in review history and exports never keeps a phone number or email (as approvals and contacts)."""
+    note = " ".join(reason.split())
+    if not 3 <= len(note) <= limit:
+        raise InvalidRequest(f"reason must be 3-{limit} characters")
+    return scrub_text(note, limit=limit * 2)[:limit]  # a placeholder can be longer than what it replaced
+
+
 def adjudicate(
     db: Session,
     *,
@@ -432,9 +446,7 @@ def adjudicate(
     item = _item(db, org, run_id, item_id)
     if item.version != expected_version:
         raise Conflict("this item changed since you loaded it; reload and review again")
-    reason = " ".join(reason.split())
-    if not 3 <= len(reason) <= 1000:
-        raise InvalidRequest("reason must be 3-1000 characters")
+    reason = _clean(reason, 1000)
     now = clock.now()
     state = current_eligibility(db, org, item, now)
     if verdict == "supported" and state != "usable":
@@ -469,7 +481,21 @@ def adjudicate(
 
 
 def still_displayed(db: Session, org: uuid.UUID, item: EvidenceEvalItem, now: datetime) -> bool:
-    current = {d["item_kind"] + "|" + d["ref"]: d for d in displayed_claims(db, org, item.account_id, now)}
+    return _displayed_in(item, _displayed_index(db, org, item.account_id, now))
+
+
+def _displayed_index(db: Session, org: uuid.UUID, account_id: uuid.UUID, now: datetime) -> dict[str, dict[str, Any]]:
+    return {d["item_kind"] + "|" + d["ref"]: d for d in displayed_claims(db, org, account_id, now)}
+
+
+def _claim_key(item: EvidenceEvalItem) -> tuple[str, ...]:
+    """The same displayed claim across runs: a fact by id; a derived statement by account, key and text."""
+    if item.item_kind == "fact":
+        return ("fact", item.ref)
+    return (str(item.account_id), item.item_kind, item.ref.split(":", 1)[1], item.display_text)
+
+
+def _displayed_in(item: EvidenceEvalItem, current: dict[str, dict[str, Any]]) -> bool:
     if item.item_kind == "fact":
         return f"fact|{item.ref}" in current
     key = item.ref.split(":", 1)[1]
@@ -563,9 +589,7 @@ def remediate(
     )
     if fact is None:
         raise NotFound()
-    note = " ".join(reason.split())
-    if not 3 <= len(note) <= 600:
-        raise InvalidRequest("reason must be 3-600 characters")
+    note = _clean(reason, 600)
     # `correct_fact` commits on its own. If an earlier attempt (or a concurrent one) already withdrew the fact,
     # link that correction instead of failing forever with "already corrected".
     successor = db.scalar(
@@ -659,6 +683,32 @@ def run_view(db: Session, run: EvidenceEvalRun, *, with_items: bool) -> dict[str
         "finalized_at": run.finalized_at.isoformat() if run.finalized_at else None,
     }
     if with_items:
+        # The frozen sample's membership (the EVAL-07 manifest), including accounts that display no claim at all,
+        # so a reviewer can confirm each sampled school exists and an export can be checked against the seed.
+        claims_per_account: dict[str, int] = {}
+        for i in items:
+            claims_per_account[str(i.account_id)] = claims_per_account.get(str(i.account_id), 0) + 1
+        sampled = {
+            str(a.id): a
+            for a in db.scalars(
+                select(Account).where(
+                    Account.organization_id == run.organization_id,
+                    Account.id.in_([uuid.UUID(a) for a in run.account_ids]),
+                )
+            )
+        }
+        body["sampled_accounts"] = [
+            {
+                "account_id": account_id,
+                "canonical_name": sampled[account_id].canonical_name if account_id in sampled else None,
+                "locality": sampled[account_id].locality if account_id in sampled else None,
+                "provenance_now": provenance(db, run.organization_id, sampled[account_id])
+                if account_id in sampled
+                else None,
+                "claims": claims_per_account.get(account_id, 0),
+            }
+            for account_id in run.account_ids
+        ]
         remediated = (
             {
                 r.item_id: str(r.correction_fact_id)
@@ -695,6 +745,37 @@ def run_view(db: Session, run: EvidenceEvalRun, *, with_items: bool) -> dict[str
 GATE_MAX_AGE = timedelta(days=90)
 
 
+def known_failures_displayed(db: Session, org: uuid.UUID, now: datetime) -> int:
+    """Claims whose latest finalized human verdict (across every finalized run) is a failure and that are still
+    displayed as fact now. A later finalized `supported` verdict on the same claim supersedes an earlier failure."""
+    rows = db.execute(
+        select(EvidenceEvalItem)
+        .join(
+            EvidenceEvalRun,
+            (EvidenceEvalRun.organization_id == EvidenceEvalItem.organization_id)
+            & (EvidenceEvalRun.id == EvidenceEvalItem.run_id),
+        )
+        .where(
+            EvidenceEvalItem.organization_id == org,
+            EvidenceEvalRun.finalized_at.is_not(None),
+            EvidenceEvalItem.verdict.is_not(None),
+        )
+        .order_by(EvidenceEvalRun.finalized_at, EvidenceEvalRun.id)
+    ).scalars()
+    latest: dict[tuple[str, ...], EvidenceEvalItem] = {}
+    for item in rows:
+        latest[_claim_key(item)] = item  # later finalized runs overwrite earlier verdicts
+    shown: dict[uuid.UUID, dict[str, dict[str, Any]]] = {}
+    count = 0
+    for item in latest.values():
+        if item.verdict not in FAILING:
+            continue
+        if item.account_id not in shown:
+            shown[item.account_id] = _displayed_index(db, org, item.account_id, now)
+        count += _displayed_in(item, shown[item.account_id])
+    return count
+
+
 def gate(db: Session, org: uuid.UUID, now: datetime) -> dict[str, Any]:
     """Fail-closed downstream enrollment gate: only a finalized, real, PASSED evaluation opens it, and only for
     `GATE_MAX_AGE` after it was finalized (evidence ages; the audit must be repeated)."""
@@ -708,6 +789,18 @@ def gate(db: Session, org: uuid.UUID, now: datetime) -> dict[str, Any]:
         return {"enrollment_allowed": False, "status": "BLOCKED", "reason": "no finalized evidence evaluation"}
     expired = latest.finalized_at is not None and now - latest.finalized_at > GATE_MAX_AGE
     allowed = latest.result == "PASSED" and latest.corpus_status == "OK" and not expired
+    if allowed:
+        # A pass on one sample never hides claims a person already judged unsupported in another sample (another
+        # seed, or an earlier baseline) while they are still displayed as fact.
+        known = known_failures_displayed(db, org, now)
+        if known:
+            return {
+                "enrollment_allowed": False,
+                "status": "KNOWN_FAILURES_DISPLAYED",
+                "reason": f"{known} claim(s) judged unsupported in a finalized evaluation are still displayed as "
+                "fact; withdraw or correct them",
+                "run_id": str(latest.id),
+            }
     return {
         "enrollment_allowed": allowed,
         "status": "EXPIRED" if expired else latest.result,
