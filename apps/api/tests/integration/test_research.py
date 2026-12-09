@@ -202,6 +202,19 @@ def test_research_02_excerpt_anchored_claims_review_into_source_supported_facts(
         audit = session.scalar(select(ActionAudit).where(ActionAudit.action_type == "account.fact_added"))
         assert audit is not None and audit.details_json["origin"] == "research_review"
 
+    # Retention is rechecked at render time: past the source TTL the account Evidence withholds the
+    # verbatim excerpt exactly as the research run view does (ADR-016), and keeps the stale label.
+    clock: FixedClock = app.state.clock
+    clock.advance(timedelta(days=60))
+    client.cookies.clear()
+    logged_in(client, "operator@r.example")
+    later = {f["claim_type"] + str(f["value"]): f for f in client.get(f"/api/v1/accounts/{account}").json()["facts"]}
+    expired = later["campus_count{'count': 2}"]
+    assert expired["evidence_excerpt"] is None and expired["is_stale"] is True
+    assert expired["evidence_excerpt_withheld_reason"] == "source_rights_expired"
+    assert "We operate two campuses" not in client.get(f"/api/v1/accounts/{account}").text
+    assert later["campus_count{'count': 3}"]["evidence_excerpt_withheld_reason"] is None  # never had an excerpt
+
 
 # --- RESEARCH-03 ---------------------------------------------------------------------------------------------
 

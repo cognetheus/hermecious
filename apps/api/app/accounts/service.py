@@ -8,7 +8,7 @@ transaction: on any failure nothing is persisted.
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -23,12 +23,13 @@ from app.accounts.models import (
     AccountStatus,
     ConfidenceLabel,
     SourceRecord,
+    StorageClass,
     VerificationStatus,
     Vertical,
 )
 from app.auth.dependencies import ROLE_CAPABILITIES, Capability
 from app.auth.service import Actor
-from app.core.clock import Clock
+from app.core.clock import BUSINESS_TZ, Clock
 from app.core.errors import Conflict, Forbidden, InvalidRequest, NotFound
 
 # New assertions start as one of these; disputed/rejected come from later review flows.
@@ -218,6 +219,14 @@ def add_account_fact(
     if status not in NEW_FACT_STATUSES:
         raise InvalidRequest("new facts must be source_supported or hypothesis")
     now = clock.now()
+    # A deferral is in force only while `until` is after today in Asia/Karachi (qualification rubric):
+    # a new one that is already over would be stored but never respected. Corrections keep history.
+    if (
+        isinstance(claim, claims.ReviewDeferral)
+        and supersedes_fact_id is None
+        and date.fromisoformat(claim.until) <= now.astimezone(BUSINESS_TZ).date()
+    ):
+        raise InvalidRequest("a new review deferral must end after today (Asia/Karachi)")
     observed_at = _aware(observed_at, "observed_at")
     if observed_at > now + CLOCK_SKEW:
         raise InvalidRequest("observed_at is in the future")
@@ -289,6 +298,8 @@ class FactView:
     supersedes_fact_id: uuid.UUID | None = None
     superseded_by_fact_id: uuid.UUID | None = None
     correction_reason: str | None = None
+    # Set when a stored excerpt is not shown because its source's retention rights lapsed (ADR-016).
+    evidence_excerpt_withheld_reason: str | None = None
 
     @property
     def is_current(self) -> bool:
@@ -300,6 +311,22 @@ class AccountEvidence:
     account: Account
     aliases: list[str]
     facts: list[FactView]
+
+
+def excerpt_withheld_reason(source: SourceRecord | None, now: datetime) -> str | None:
+    """Why a stored verbatim excerpt may not be shown now (None = it may). Rechecked at every render:
+    retention rights can lapse (source TTL) or be narrowed (rights policy) after the excerpt was stored."""
+    if source is None:
+        return "source_not_found"
+    if source.expires_at is not None and source.expires_at <= now:
+        return "source_rights_expired"
+    try:
+        policy.check_storage(source.provider, source.permitted_storage_class, None, source.external_key)
+    except policy.PolicyViolation:
+        return "source_rights_not_permitted"
+    if source.permitted_storage_class != StorageClass.FULL_ALLOWED:
+        return "source_rights_not_permitted"
+    return None
 
 
 def get_account_with_evidence(db: Session, *, actor: Actor, clock: Clock, account_id: uuid.UUID) -> AccountEvidence:
@@ -327,6 +354,7 @@ def get_account_with_evidence(db: Session, *, actor: Actor, clock: Clock, accoun
     facts = []
     for fact, source in rows:
         expired = [t for t in (fact.expires_at, source.expires_at if source else None) if t is not None]
+        withheld = excerpt_withheld_reason(source, now) if fact.evidence_excerpt is not None else None
         facts.append(
             FactView(
                 id=fact.id,
@@ -335,7 +363,8 @@ def get_account_with_evidence(db: Session, *, actor: Actor, clock: Clock, accoun
                 confidence_label=fact.confidence_label,
                 verification_status=fact.verification_status,
                 observed_at=fact.observed_at,
-                evidence_excerpt=fact.evidence_excerpt,
+                evidence_excerpt=None if withheld else fact.evidence_excerpt,
+                evidence_excerpt_withheld_reason=withheld,
                 source=SourceView(
                     id=source.id,
                     provider=source.provider,

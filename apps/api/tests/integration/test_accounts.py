@@ -16,7 +16,7 @@ from app.auth.models import Role
 from app.core.clock import FixedClock
 from app.core.errors import Conflict, Forbidden, InvalidRequest, NotFound
 from app.core.settings import Settings
-from tests.integration.auth_helpers import db
+from tests.integration.auth_helpers import add_user, db
 from tests.integration.lahore_fixtures import (
     SCHOOLS,
     SCHOOLS_VERTICAL_ID,
@@ -83,6 +83,24 @@ def test_lahore_school_with_source_supported_fact(app: FastAPI) -> None:
     assert view.source.permitted_storage_class == "full_allowed"
     assert view.source.rights_policy_version.startswith("rights-")
     assert view.source.observed_at == app.state.clock.now() - timedelta(hours=1)
+    assert view.evidence_excerpt_withheld_reason is None
+
+
+def test_excerpt_is_withheld_once_source_retention_expires(app: FastAPI) -> None:
+    actor = new_org_actor(app)
+    account = school_account(app, actor)
+    source = website_source(app, actor, expires_in=timedelta(days=30))
+    fact(app, actor, account.id, source_record_id=source.id, evidence_excerpt="Admissions open at both campuses.")
+    clock: FixedClock = app.state.clock
+    clock.advance(timedelta(days=31))
+    with db(app) as session:
+        evidence = service.get_account_with_evidence(session, actor=actor, clock=clock, account_id=account.id)
+    [view] = evidence.facts
+    assert view.evidence_excerpt is None and view.is_stale
+    assert view.evidence_excerpt_withheld_reason == "source_rights_expired"
+    with db(app) as session:  # the row is unchanged; only the rendering withholds it
+        stored = session.scalar(select(AccountFact.evidence_excerpt))
+    assert stored == "Admissions open at both campuses."
 
 
 # --- DATA-04 -----------------------------------------------------------------------------------
@@ -140,7 +158,73 @@ def test_cross_org_links_fail_in_the_database(app: FastAPI, app_settings: Settin
             " VALUES (gen_random_uuid(), %(org)s, %(acc)s, 'x', now())",
             {"org": org_a.organization_id, "acc": account_b.id},
         )
+    with pytest.raises(psycopg.errors.ForeignKeyViolation, match="fk_account_aliases_org_source"):
+        raw(
+            app_settings,
+            "INSERT INTO account_aliases (id, organization_id, account_id, normalized_name, source_record_id,"
+            " created_at) VALUES (gen_random_uuid(), %(org)s, %(acc)s, 'x', %(src)s, now())",
+            {"org": org_a.organization_id, "acc": account_a.id, "src": source_b.id},
+        )
     assert count(app, AccountFact) == 0 and count(app, AccountAlias) == 0
+
+
+def test_correction_recorder_and_audit_links_fail_across_orgs_in_the_database(
+    app: FastAPI, app_settings: Settings
+) -> None:
+    """ACCOUNT-07 at the database level: the 0005 composite FKs and correction CHECKs."""
+    org_a, org_b = new_org_actor(app, "Org A"), new_org_actor(app, "Org B")
+    user_a = add_user(app, org_a.organization_id, "owner-a@synthetic.example")
+    user_b = add_user(app, org_b.organization_id, "owner-b@synthetic.example")
+    account_a, account_b = school_account(app, org_a), school_account(app, org_b)
+    fact_a = fact(app, org_a, account_a.id, verification_status="hypothesis", confidence_label="weak")
+    fact_b = fact(app, org_b, account_b.id, verification_status="hypothesis", confidence_label="weak")
+    insert_fact = (
+        "INSERT INTO account_facts (id, organization_id, account_id, claim_type, typed_value_json,"
+        " confidence_label, verification_status, observed_at, created_at, supersedes_fact_id, correction_reason,"
+        " recorded_by) VALUES (gen_random_uuid(), %(org)s, %(acc)s, 'campus_count', '{\"count\": 3}', 'weak',"
+        " 'hypothesis', now(), now(), %(sup)s, %(reason)s, %(by)s)"
+    )
+    in_b = {"org": org_b.organization_id, "acc": account_b.id, "sup": None, "reason": None, "by": None}
+    with pytest.raises(psycopg.errors.ForeignKeyViolation, match="fk_account_facts_org_supersedes"):
+        raw(app_settings, insert_fact, {**in_b, "sup": fact_a.id, "reason": "corrected count"})
+    with pytest.raises(psycopg.errors.ForeignKeyViolation, match="fk_account_facts_org_recorder"):
+        raw(app_settings, insert_fact, {**in_b, "by": user_a})
+    with pytest.raises(psycopg.errors.CheckViolation, match="ck_account_facts_correction_has_reason"):
+        raw(app_settings, insert_fact, {**in_b, "sup": fact_b.id})
+    with pytest.raises(psycopg.errors.CheckViolation, match="ck_account_facts_correction_has_reason"):
+        raw(app_settings, insert_fact, {**in_b, "reason": "no superseded fact"})
+    with pytest.raises(psycopg.errors.CheckViolation, match="ck_account_facts_reason_length"):
+        raw(app_settings, insert_fact, {**in_b, "sup": fact_b.id, "reason": "ab"})
+    insert_audit = (
+        "INSERT INTO action_audits (id, organization_id, actor_user_id, action_type, target_type, target_id,"
+        " details_json, recorded_at) VALUES (gen_random_uuid(), %(org)s, %(actor)s, 'account.update', 'account',"
+        " %(target)s, '{}', now())"
+    )
+    with pytest.raises(psycopg.errors.ForeignKeyViolation, match="fk_action_audits_org_actor"):
+        raw(app_settings, insert_audit, {"org": org_b.organization_id, "actor": user_a, "target": account_b.id})
+    # Control: the same rows scoped to one organization are accepted.
+    raw(app_settings, insert_fact, {**in_b, "sup": fact_b.id, "reason": "corrected count", "by": user_b})
+    raw(app_settings, insert_audit, {"org": org_b.organization_id, "actor": user_b, "target": account_b.id})
+    assert count(app, AccountFact) == 3
+
+
+def test_area_uniqueness_treats_null_district_and_city_case_as_one_area(app: FastAPI, app_settings: Settings) -> None:
+    org_a, org_b = new_org_actor(app, "Org A"), new_org_actor(app, "Org B")
+    insert_area = (
+        "INSERT INTO areas (id, organization_id, city, district_name, created_at)"
+        " VALUES (gen_random_uuid(), %(org)s, %(city)s, %(district)s, now())"
+    )
+    raw(app_settings, insert_area, {"org": org_a.organization_id, "city": "Lahore", "district": None})
+    with pytest.raises(psycopg.errors.UniqueViolation, match="uq_areas_org_city_district"):
+        raw(app_settings, insert_area, {"org": org_a.organization_id, "city": "Lahore", "district": None})
+    with pytest.raises(psycopg.errors.UniqueViolation, match="uq_areas_org_city_district"):
+        raw(app_settings, insert_area, {"org": org_a.organization_id, "city": "lahore", "district": None})
+    raw(app_settings, insert_area, {"org": org_a.organization_id, "city": "Lahore", "district": "Gulberg"})
+    with pytest.raises(psycopg.errors.UniqueViolation, match="uq_areas_org_city_district"):
+        raw(app_settings, insert_area, {"org": org_a.organization_id, "city": "LAHORE", "district": "gulberg"})
+    raw(app_settings, insert_area, {"org": org_b.organization_id, "city": "Lahore", "district": None})
+    with psycopg.connect(str(app_settings.database_url)) as conn:
+        assert conn.execute("SELECT count(*) FROM areas").fetchone() == (3,)
 
 
 def test_cross_org_service_access_looks_like_not_found(app: FastAPI) -> None:
@@ -253,6 +337,10 @@ def test_same_normalized_name_in_two_localities_stays_two_accounts(app: FastAPI)
         ({"url": "https://metadata.google.internal/computeMetadata"}, "private or internal"),
         ({"url": "https://user:pw@crescent-valley.example/"}, "credentials"),
         ({"url": "https://crescent-valley.example/?token=abc123"}, "secret-bearing"),
+        ({"url": "https://crescent-valley.example/?client_secret=abc123"}, "secret-bearing"),
+        ({"url": "https://127.1/"}, "private or internal"),
+        ({"url": "http://169.254.43518/latest"}, "private or internal"),
+        ({"url": "https://127.0.0.1%2e/"}, "private or internal"),
         ({"url": "https://crescent-valley.example/#section"}, "fragment"),
         ({"url": "ftp://crescent-valley.example/file"}, "scheme"),
         ({"url": "javascript:alert(1)"}, "scheme"),
@@ -273,6 +361,10 @@ def test_same_normalized_name_in_two_localities_stays_two_accounts(app: FastAPI)
         "metadata-host",
         "userinfo",
         "secret-query",
+        "secret-query-suffix",
+        "short-loopback",
+        "short-metadata-ip",
+        "encoded-host",
         "fragment",
         "ftp",
         "javascript",
@@ -480,7 +572,17 @@ def test_failed_fact_insert_leaves_session_usable_and_nothing_partial(app: FastA
     actor = new_org_actor(app)
     account = school_account(app, actor)
     with db(app) as session:
-        session.begin_nested()
+        # Work flushed before the savepoint must survive the savepoint's rollback.
+        session.add(
+            AccountAlias(
+                organization_id=actor.organization_id,
+                account_id=account.id,
+                normalized_name="outer work before savepoint",
+                created_at=app.state.clock.now(),
+            )
+        )
+        session.flush()
+        savepoint = session.begin_nested()
         session.add(
             AccountFact(
                 organization_id=actor.organization_id,
@@ -495,9 +597,12 @@ def test_failed_fact_insert_leaves_session_usable_and_nothing_partial(app: FastA
         )
         with pytest.raises(Exception, match="supported_requires_source|supported_not_unknown"):
             session.flush()
-        session.rollback()
+        savepoint.rollback()  # the savepoint only, not the outer transaction
+        assert session.in_transaction()
         assert session.scalar(select(func.count()).select_from(AccountFact)) == 0
+        session.commit()
     assert count(app, AccountFact) == 0
+    assert count(app, AccountAlias) == 1
 
 
 def test_optimistic_version_rejects_a_stale_writer(app: FastAPI) -> None:

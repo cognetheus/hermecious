@@ -27,7 +27,7 @@ Each fact carries:
 - `is_stale` (the fact or its source has expired; `source_supported` and stale can both be true);
 - `is_current` (no successor);
 - `source` (provider, URL, storage class, rights version, observed and expires times; never payload references);
-- `evidence_excerpt` (plain text, ≤1000 characters, `full_allowed` sources only);
+- `evidence_excerpt` (plain text, ≤1000 characters, `full_allowed` sources only). It is re-checked on every read. Once the source has expired or no longer grants `full_allowed`, the field is `null` and `evidence_excerpt_withheld_reason` gives the reason (`source_rights_expired`, `source_rights_not_permitted` or `source_not_found`). Otherwise that field is `null`;
 - `supersedes_fact_id`, `superseded_by_fact_id`, `correction_reason`, `recorded_by`.
 
 A hypothesis is never labelled verified. A URL alone does not support any statement. An unknown value stays `unknown`, and absence of evidence is never shown as absence.

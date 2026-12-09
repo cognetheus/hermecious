@@ -1,6 +1,11 @@
 # Core domain contract: accounts, sources, aliases, facts (P1.2)
 
-Migration `0003` (on top of P1.1's `0002` identity tables). Models: `apps/api/app/accounts/models.py`. Services: `apps/api/app/accounts/service.py`. This is the data substrate for Lahore account research. It has **no HTTP API yet** (P1.4) and **no fetchers** (P2).
+Migration `0003` (on top of P1.1's `0002` identity tables). Models: `apps/api/app/accounts/models.py`. Services: `apps/api/app/accounts/service.py`. This is the data substrate for Lahore account research. Fetchers are not part of this layer. Current consumers:
+- the P1.4 HTTP API: `/api/v1/accounts`, see [`account-management.md`](account-management.md);
+- P2 discovery, see [`source-adapters.md`](source-adapters.md);
+- P3 research, see [`research.md`](research.md).
+
+Later subphases extend the tables below. Each extension's owning document is linked from the table, and the code in `app/accounts/policy.py` and `app/accounts/claims.py` is authoritative.
 
 ## Tables
 
@@ -24,8 +29,10 @@ All timestamps are `timestamptz`. Services require timezone-aware inputs and sto
 | `create_account(actor, vertical_id, name, city, locality?)` | MUTATE (owner, operator) | Name NFKC-normalized and trimmed; control and bidi-override characters rejected. `normalized_name` = casefold, punctuation removed, single-spaced. Status `discovered` |
 | `add_source_record(actor, provider, source_url, observed_at, storage_class, rights_policy_version, external_key?, payload_reference?, expires_at?)` | MUTATE | Provider allowlist and storage-class policy, URL screening, `observed_at` not in the future (5 min skew), duplicate key gives `Conflict` |
 | `add_alias(actor, account_id, name, source_record_id?)` | MUTATE | Duplicate normalized alias gives `Conflict` |
-| `add_account_fact(actor, account_id, claim_type, typed_value, confidence_label, verification_status, observed_at, source_record_id?, expires_at?, evidence_excerpt?)` | MUTATE | See the fact rules below |
-| `get_account_with_evidence(actor, account_id)` | READ (all roles) | Account, aliases, and facts with source provenance and an `is_stale` flag |
+| `add_account_fact(actor, account_id, claim_type, typed_value, confidence_label, verification_status, observed_at, source_record_id?, expires_at?, evidence_excerpt?, recorded_by?, supersedes_fact_id?, correction_reason?, commit=True)` | MUTATE | See the fact rules below. `recorded_by`, `supersedes_fact_id` and `correction_reason` were added by P1.4 for the correction chain ([`account-management.md`](account-management.md)). With `commit=False` the caller owns the transaction |
+| `get_account_with_evidence(actor, account_id)` | READ (all roles) | Returns the account, its aliases, and facts with source provenance and an `is_stale` flag. A stored excerpt is re-checked at read time. When the source has expired or no longer grants `full_allowed`, the excerpt is withheld and `evidence_excerpt_withheld_reason` gives the reason (ADR-016 amendment, proposed) |
+
+`create_account` and `add_source_record` also take `commit=True`. With `commit=False` the caller owns the transaction (P1.4, P2).
 
 Each mutation is a single transaction. Any policy failure raises before writing, and integrity races roll back and raise `Conflict`. Errors use the P0.4 typed errors: `InvalidRequest` (400) with a fixed message, `NotFound` (404), `Conflict` (409), `Forbidden` (403).
 
@@ -38,6 +45,8 @@ Each mutation is a single transaction. Any policy failure raises before writing,
 | `first_party_website` | all | yes | no | A school's own site, where access is allowed |
 | `google_places` | `metadata_only` | no | no | **Place ID only** (`external_key` required); no content caching (blueprint §7) |
 | `fixture` | all | no | yes | Tests |
+| `fixture_lahore_schools` | all | no | no | P2.1 synthetic discovery fixture; `external_key` required ([`source-adapters.md`](source-adapters.md)) |
+| `osm_overpass_schools` | `metadata_only` | no | no | P2.2 OpenStreetMap via Overpass (ODbL, ADR-013); `external_key` (`{type}/{id}`) required ([`source-adapters.md`](source-adapters.md)) |
 
 Unknown providers are refused. Public availability never implies permission to store, enrich or contact. Storing a source record never implies permission to contact anyone (contacts and consent are separate, later models).
 
@@ -46,8 +55,8 @@ Unknown providers are refused. Public availability never implies permission to s
 **URL screening (ingestion baseline only).** URLs must:
 - be `https`, or `http` where the provider allows it;
 - contain no credentials and no fragment;
-- carry no secret-bearing query parameters (`token`, `key`, `sig`, `session`, `code`, …);
-- not point at a private, loopback, link-local or metadata IP, `localhost`, `*.internal`/`.local`/`.lan`, or a single-label host;
+- carry no secret-bearing query parameters. Exact names such as `token`, `key`, `sig`, `session` and `code` are refused. So is any name containing `token`, `secret`, `passw`, `signature`, `credential`, `api_key`/`api-key`/`apikey` or `jwt`, and any name ending in `_key`, `-key` or `.key`. `;` counts as a separator;
+- not point at a private, loopback, link-local or metadata IP, `localhost`, `*.internal`/`.local`/`.lan`, or a single-label host. A host whose last label is numeric must be a canonical public dotted-quad. Short, octal and hex forms such as `127.1`, `0x7f.0.0.1` and `169.254.43518` are refused. So are percent-encoded hosts, IPv6 zone IDs, and IPv6 addresses that embed a non-public IPv4 address;
 - contain no control or bidi characters, and be ≤ 2048 characters.
 
 Outbound fetch and SSRF protection are **not** provided here (P2.1, P11.1).
@@ -66,7 +75,10 @@ Allowlisted claim types, each with a strict, extra-forbidding Pydantic model:
 | `software_in_use` | `{"status": "observed", "product": ≤100}` or `{"status": "unknown"}` | `unknown` |
 | `website_presence` | `{"status": present \| unknown}` | `unknown` |
 | `public_contact_channel` | `{"channel": website_form \| public_phone_listed \| public_email_listed \| social_page}` | none |
+| `hard_disqualifier` | `{"reason": school_closed \| not_a_school \| outside_service_area \| declined_vendor_contact}` | none. Added by P3.3, see [`qualification.md`](qualification.md) |
+| `review_deferral` | `{"reason": asked_to_reconnect_later \| contract_in_place \| budget_cycle \| term_in_progress, "until": "YYYY-MM-DD"}` | none. Added by P3.3, see [`qualification.md`](qualification.md). A **new** deferral must end after today in Asia/Karachi. A correction (`supersedes_fact_id`) may record a past date |
 
+- **Free text** (`signal`, `product`) is NFKC-normalized and whitespace-collapsed. Control and bidi-override characters are rejected, as they are for names.
 - **No absence claims.** There is no "no website", "no software" or "none" value: not seeing something is not evidence it is absent.
 - **Unknown stays unknown.** An unknown value must be `hypothesis` with `unknown` confidence; it can never be source-supported.
 - **`source_supported`** requires an in-organization source that has not expired and a confidence other than `unknown`.

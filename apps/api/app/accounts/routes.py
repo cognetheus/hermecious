@@ -128,6 +128,7 @@ def fact_view(fact: service.FactView) -> dict[str, Any]:
         "is_stale": fact.is_stale,
         "is_current": fact.is_current,
         "evidence_excerpt": fact.evidence_excerpt,
+        "evidence_excerpt_withheld_reason": fact.evidence_excerpt_withheld_reason,
         "source": {
             "id": str(source.id),
             "provider": source.provider,

@@ -7,6 +7,7 @@ import {
   describeValue,
   type Fact,
   karachiTime,
+  loadFailureText,
   verificationLabel,
 } from "../../../lib/accounts";
 import AccountEditor from "./account-editor";
@@ -39,6 +40,9 @@ function FactCard({ fact, canEdit, accountId }: { fact: Fact; canEdit: boolean; 
         <p>No source: this is not verified evidence.</p>
       )}
       {fact.evidence_excerpt ? <blockquote>{fact.evidence_excerpt}</blockquote> : null}
+      {fact.evidence_excerpt_withheld_reason ? (
+        <p>Excerpt withheld: {fact.evidence_excerpt_withheld_reason}.</p>
+      ) : null}
       {fact.correction_reason ? <p>Correction reason: {fact.correction_reason}</p> : null}
       {canEdit && fact.is_current ? <CorrectionForm accountId={accountId} fact={fact} /> : null}
     </article>
@@ -47,13 +51,30 @@ function FactCard({ fact, canEdit, accountId }: { fact: Fact; canEdit: boolean; 
 
 export default async function AccountPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const [{ body: me }, response] = await Promise.all([
+  const [meResponse, response] = await Promise.all([
     apiGet<CurrentUser>("/api/v1/auth/me"),
     apiGet<AccountDetail>(`/api/v1/accounts/${encodeURIComponent(id)}`),
   ]);
   if (response.status === 404 || response.status === 422) {
     notFound();
   }
+  if (response.status !== 200 || meResponse.status !== 200) {
+    // Never render (or guess edit rights from) an error envelope as if it were data.
+    const failure =
+      response.status !== 200
+        ? loadFailureText("this account", response.status, response.body)
+        : loadFailureText("your session", meResponse.status, meResponse.body);
+    return (
+      <main>
+        <p>
+          <Link href="/accounts">All accounts</Link>
+        </p>
+        <h1>Account</h1>
+        <p role="alert">{failure}</p>
+      </main>
+    );
+  }
+  const me = meResponse.body;
   const account = response.body;
   const canEdit = me.role !== "observer" && account.status !== "excluded";
   const current = account.facts.filter((f) => f.is_current);

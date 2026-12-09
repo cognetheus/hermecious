@@ -11,8 +11,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
+from app.accounts import management
 from app.accounts.models import ActionAudit, Vertical
 from app.core.clock import FixedClock
+from app.core.errors import InvalidRequest
 from app.offers import schemas
 from app.offers import service as offer_service
 from app.qualification.models import Assessment
@@ -168,8 +170,12 @@ def test_qualify_04_05_exclude_and_nurture_need_documented_evidence(
     offer = publish_offer(app, org)
     guessed = _manual_fact(app, org, account, "hard_disqualifier", {"reason": "school_closed"}, status="hypothesis")
     assert assess(client, operator, account, offer).json()["decision"] == "investigate"
+    # A new deferral that is already over (clock: 2026-10-23 in Asia/Karachi) would never be in force: refused.
+    for lapsed in ("2026-10-23", "2026-10-22", "2020-01-01"):
+        with pytest.raises(InvalidRequest, match="must end after today"):
+            _manual_fact(app, org, account, "review_deferral", {"reason": "budget_cycle", "until": lapsed})
     deferral = {"reason": "asked_to_reconnect_later", "until": "2027-03-01"}
-    _manual_fact(app, org, account, "review_deferral", deferral, status="hypothesis")
+    guessed_deferral = _manual_fact(app, org, account, "review_deferral", deferral, status="hypothesis")
     assert assess(client, operator, account, offer).json()["decision"] == "investigate"  # a guess is not a deferral
     _manual_fact(app, org, account, "review_deferral", deferral)
     nurture = assess(client, operator, account, offer).json()
@@ -178,6 +184,25 @@ def test_qualify_04_05_exclude_and_nurture_need_documented_evidence(
     excluded = assess(client, operator, account, offer).json()
     assert excluded["decision"] == "exclude"
     assert [r.decision for r in rows(app, account)] == ["investigate", "investigate", "nurture", "exclude"]
+    # Correcting a historic deferral to the date that was really given stays possible, even if it has passed.
+    past = management.FactInput(
+        claim_type="review_deferral",
+        value={"reason": "budget_cycle", "until": "2026-09-30"},
+        verification_status="hypothesis",
+        confidence_label="weak",
+        observed_at=app.state.clock.now(),
+    )
+    with db(app) as session:
+        corrected = management.correct_fact(
+            session,
+            actor=org.actor,
+            clock=app.state.clock,
+            account_id=account,
+            fact_id=guessed_deferral,
+            reason="date recorded wrongly",
+            data=past,
+        )
+        assert corrected.supersedes_fact_id == guessed_deferral
     assert guessed
 
 

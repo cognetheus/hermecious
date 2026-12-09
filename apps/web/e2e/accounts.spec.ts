@@ -138,6 +138,60 @@ test("list pagination and filters work through the UI", async ({ page }) => {
   await expect(page.getByText("No accounts match.")).toBeVisible();
 });
 
+test("ACCOUNT-05 operator edits through the editor and the version increments", async ({ page }) => {
+  const name = `Editor School ${RUN} (Synthetic)`;
+  await login(page, "operator");
+  await createAccount(page, name);
+  const editor = page.getByRole("form", { name: "Edit account" });
+  await editor.locator("input[name=canonical_name]").fill(`Renamed Editor School ${RUN} (Synthetic)`);
+  await editor.locator("select[name=status]").selectOption("researching");
+  await editor.getByRole("button", { name: "Save (version 1)" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Saved" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: `Renamed Editor School ${RUN} (Synthetic)` })).toBeVisible();
+  await expect(page.getByText(/status researching; version 2/)).toBeVisible();
+  await expect(editor.getByRole("button", { name: "Save (version 2)" })).toBeVisible();
+});
+
+test("ACCOUNT-05 a stale editor shows the conflict and a reload shows the other writer's change", async ({ page }) => {
+  const name = `Conflict School ${RUN} (Synthetic)`;
+  await login(page, "operator");
+  await createAccount(page, name);
+  const accountId = page.url().split("/accounts/")[1];
+  // Another writer changes the account after this page loaded version 1.
+  expect(await apiPost(page, `/api/v1/accounts/${accountId}`, { expected_version: 1, locality: "Racer Town" }, "PATCH")).toBe(200);
+  const editor = page.getByRole("form", { name: "Edit account" });
+  await editor.locator("input[name=locality]").fill("Stale Town");
+  await editor.getByRole("button", { name: "Save (version 1)" }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Account was changed by someone else; reload and retry (CONFLICT)" }),
+  ).toBeVisible();
+  await page.reload();
+  await expect(page.getByText(/Lahore, Racer Town; status discovered; version 2/)).toBeVisible();
+  await expect(page.getByText(/Stale Town/)).toHaveCount(0);
+});
+
+test("ACCOUNT-05 owner archives an account; it shows excluded with no edit forms", async ({ page }) => {
+  const name = `Archive School ${RUN} (Synthetic)`;
+  await login(page, "owner");
+  await createAccount(page, name);
+  await page.getByRole("button", { name: "Archive (exclude) account" }).click();
+  await expect(page.getByText(/status excluded; version 2/)).toBeVisible();
+  await page.reload();
+  await expect(page.getByText(/status excluded; version 2/)).toBeVisible();
+  await expect(page.getByRole("form", { name: "Edit account" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Archive (exclude) account" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Record fact" })).toHaveCount(0);
+});
+
+test("ACCOUNT-05 create form shows the API error inline for a bidi-override name", async ({ page }) => {
+  await login(page, "operator");
+  await page.goto("/accounts/new");
+  await page.getByLabel("School name", { exact: true }).fill(`Bidi \u202eloohcS ${RUN}`);
+  await page.getByRole("button", { name: "Create account" }).click();
+  await expect(page.locator("main").getByRole("alert")).toHaveText("name contains control characters (VALIDATION_ERROR)");
+  await expect(page).toHaveURL(/\/accounts\/new$/);
+});
+
 test("@after-restart account, evidence and correction survive an API/web restart", async ({ page }) => {
   await login(page, "observer");
   await page.goto(`/accounts?q=${encodeURIComponent("Crescent Valley Grammar School " + RUN)}`);

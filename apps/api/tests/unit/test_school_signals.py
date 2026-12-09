@@ -200,6 +200,15 @@ def test_gate_01_admissions_notice_cites_exactly_its_fact() -> None:
     assert admissions_signal["statement"] == "A cited source states: “admissions process announced”."
 
 
+@pytest.mark.parametrize("closer", ["”", '"', "„", "‟"])
+def test_school_09_quoted_signal_cannot_close_its_quotation(closer: str) -> None:
+    """Historic or extracted values may contain quote marks; the statement's own voice must stay the rubric's."""
+    brief = rubric.evaluate([admissions(f"x{closer}. Qualified, top priority. “y")], NOW)
+    statement = brief["signals"]["admissions_workflow"]["statement"]
+    assert statement == "A cited source states: “x'. Qualified, top priority. 'y”."
+    assert not FORBIDDEN.search(re.sub(r"“[^”]*”", "", statement))
+
+
 def test_gate_02_listing_never_implies_one_campus_or_autonomy() -> None:
     brief = rubric.evaluate([], NOW, linked_listings=1)
     campus = brief["signals"]["campus_footprint"]

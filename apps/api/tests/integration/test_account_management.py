@@ -1,5 +1,7 @@
 """P1.4 acceptance (API): ACCOUNT-01..ACCOUNT-10 over HTTP with real sessions, CSRF and Postgres."""
 
+import base64
+import json
 import threading
 import uuid
 from collections.abc import Iterator
@@ -391,6 +393,11 @@ def test_cross_org_accounts_facts_and_sources_are_invisible(team: Team) -> None:
 # --- ACCOUNT-08 ------------------------------------------------------------------------------------
 
 
+def crafted_cursor(**fields: Any) -> str:
+    payload = {"v": 1, "u": "2026-01-01T00:00:00+00:00", "i": str(uuid.uuid4()), "f": "0" * 32, **fields}
+    return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+
+
 def test_invalid_listing_parameters_are_typed_errors(team: Team) -> None:
     team.create()
     cases: list[tuple[dict[str, Any], int]] = [
@@ -401,6 +408,10 @@ def test_invalid_listing_parameters_are_typed_errors(team: Team) -> None:
         ({"vertical_id": "not-a-uuid"}, 422),
         ({"cursor": "garbage!!"}, 400),
         ({"cursor": "x" * 600}, 422),
+        # Well-formed base64 JSON with a non-string id: must stay a typed 400, not a 500.
+        ({"cursor": crafted_cursor(i=123)}, 400),
+        ({"cursor": crafted_cursor(i=[1])}, 400),
+        ({"cursor": crafted_cursor(u=None)}, 400),
         ({"q": "%%%"}, 400),
     ]
     for params, status in cases:
