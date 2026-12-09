@@ -234,6 +234,16 @@ def test_inbox_03_08_test_send_statuses_reconcile_and_are_never_a_prospect(
     assert refused.status_code == 409 and "test recipient" in refused.json()["error"]["message"]
     party = only_thread(client)["party"]
     assert (party["type"], party["conflict"]) == ("test_recipient", None)
+    # Once the recipient is revoked the number may become a sourced contact, but the thread stays the TEST
+    # recipient's history and is flagged, never relabelled as a prospect (audit F173).
+    owner_client, csrf = flow.owner
+    revoked = owner_client.post(
+        f"/api/v1/integrations/whatsapp/test-recipients/{recipient}/revoke", headers=mutation_headers(csrf)
+    )
+    assert revoked.status_code == 200, revoked.text
+    assert add_contact(client, flow.operator, school, TEST_NUMBER).status_code == 201
+    party = only_thread(client)["party"]
+    assert (party["type"], party["conflict"]) == ("test_recipient", "matches_sourced_contact")
 
 
 # --- INBOX-04 ------------------------------------------------------------------------------------------------------

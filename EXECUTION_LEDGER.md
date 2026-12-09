@@ -16,7 +16,28 @@ The authoritative record of subphase progress. Statuses: `not-started`, `in-prog
 | P1.4 | Account management API/UI, evidence entry, corrections (Batch 03) | verified |
 | P1.5 | Durable Postgres jobs, transactional outbox, fenced runner (Batch 03) | verified |
 | P2.1 | Offline rights-aware SourceAdapter framework + synthetic fixture (Batch 03) | verified |
-| P2.2 to P12.4 | See blueprint §4 and `docs/phases/` | not-started |
+| P2.2 | First real, rights-aware Lahore discovery input (OSM Overpass) | blocked (LIVE-01..09 verified; LIVE-10 live canary needs the owner's rights review) |
+| P2.3 | Campus identity resolution | verified (fixture-only, under the P2.2 gate exception) |
+| P2.4 | Discovery runs, review and admission | verified (fixture) |
+| P3.1 | Source-backed research and extraction | verified (fixture; live research canary blocked until the owner authorizes a live source) |
+| P3.2 | School operations signals | verified |
+| P3.3 | Explainable four-axis qualification | verified |
+| P3.4 | Evidence quality evaluation | blocked (EVAL-01..06, 08..10 verified; EVAL-07 real 30-school audit needs the owner) |
+| P4.1 | Campaign foundations and candidate enrollment | verified (fixture; live approval closed by the gate by design) |
+| P4.2 | Source-grounded personalization and Draft Studio | verified (fixture) |
+| P4.3 | Channel eligibility engine | verified (fixture) |
+| P4.4 | Approval Studio and immutable draft revisions | verified |
+| P4.5 | Zero-egress sending simulator and campaign report | verified |
+| P5.1 | Typed official WhatsApp adapter and transport contracts | verified (ADR-026 Proposed) |
+| P5.2 | Signed webhook receiver, durable inbox, reconciliation | verified (synthetic; ADR-027 Proposed) |
+| P5.3 | Provider-authoritative template catalog, restricted test sending | blocked (WATEST-01..09 verified; WATEST-10 real test receipt needs the owner and Meta) |
+| P5.4 | Secure read-only WhatsApp inbox and durable timeline | verified (synthetic; ADR-029 Proposed) |
+| P5.5 | Production go/no-go and operator-only pilot gate | verified on fakes; production go-live blocked (NO_GO on owner and external prerequisites) |
+| P6.1 | Sales conversation intent taxonomy and evaluation | blocked (INTENT-07 human review pending; INTENT-08 BLOCKED_QUALITY) |
+| P6.2 | Approved-offer knowledge and grounded reply proposals | verified (synthetic; real-inbound use blocked on the P6.1 gate) |
+| P6.3 | Conversation ownership, human takeover and handoff | verified (ADR-033 Proposed) |
+| P6.4 | Multilingual conversation simulator and evaluation | blocked (BLOCKED_QUALITY, P6.1-owned: SIM-04, SIM-05, SIM-ALL) |
+| P6.5 to P12.4 | See blueprint §4 and `docs/phases/` | not-started |
 
 ## P0.1 — Repository foundation (2026-10-23)
 
@@ -3361,3 +3382,138 @@ Both are fixed in `9fa2a24` (the fixture is rebased to the run's clock; both she
   - decide the flag-gating conflict above;
   - provide human review of P6.1 gold (INTENT-07).
 - Stop for human review. No outbound send path was added, and `HERMECIOUS_LIVE_OUTBOUND_ENABLED` remains false.
+
+## P0.1–P6.1 completion audit and fixes (2026-12-09)
+
+**Why:** the owner asked to "ensure everything till 6.1 is completed, visit one by one". This section records that pass. It adds no subphase, and P6.4 stays the current, stopped subphase.
+
+**Method:**
+- **Audit.** A multi-agent audit of P0.1–P6.1 read each subphase's prompt, code, tests, ADRs and ledger rows. It produced **194 confirmed findings** (7 high, 59 medium, 128 low), 5 disputed findings and 4 wall-clock time bombs. Every finding was voted on by independent verifiers. The raw result is kept outside the repo (`.git/audit_result.json`).
+- **Fix.** Findings were grouped by module into 15 groups (G01–G15). Each group was fixed in its own git worktree, and each fix commit had to include tests that fail without it. An independent reviewer read every group's diff. The reviewers raised blocking issues on G09, G10, G11 and G12, and each got a fix-up commit. The orchestrator merged the 15 branches into `main` in order.
+- **Rules every fixer worked under:** no send gate relaxed, no live call, no ADR Status line changed, no label/dataset/manifest number changed, no ledger edit (the ledger is this section), no AI attribution in commits. Anything that needed a product or policy choice was left unimplemented and is listed below as an owner decision.
+- **Outcome:**
+  - 179 findings fixed by the groups;
+  - 3 more fixed by the orchestrator: D0, the F173 test and the F174 wording;
+  - 11 owner decisions from the groups, grouped with the questions their notes raised into the 15 rows below;
+  - the ledger-only corrections, recorded below.
+
+### CI fix before the merge (`0932f4d`)
+
+- **What failed:** CI run `48327568914` on `0129196` failed one integration test at random. `test_committed_job_without_notification_is_found_by_polling` enqueued `{"account_id": "f9281f06-…-03320216863b"}`, and the job payload screen refused it as contact data, because the phone scrubber read `03320216863` (a 03xx mobile shape) inside the UUID.
+- **Fix:** canonical UUIDs are now exempt from that screen. Non-canonical shapes are still refused. `tests/unit/test_job_payload_screen.py` pins the exact id.
+- **Local test stacks:** `scripts/test-integration.sh` and `scripts/test-e2e.sh` now give each disposable stack its own network on an explicit private /24 (10.231.0.0/16), retrying on overlap. The developer machine's ~31 existing Docker networks had used up the default address pools.
+- **Gates:** `bash scripts/check.sh` passed all 16 stages (integration 517, e2e 38 + 14). CI run `48334017451` on `0932f4d`: **success**.
+
+### Fix groups (merged into `main`)
+
+| Group | Subphases | Fix commit(s) | Fixed | Main changes |
+|---|---|---|---|---|
+| G01 | P0.1–P0.3 | `4702170` | 9 | README status; verify-setup catches commented secrets and test recipients (16 cases); `.env.example` in sync; secrets rule 3 matches the accepted 503; ADR-001 drift amendment; `**/.env*` in both Docker contexts; ShellCheck 0.9.0 pinned by image digest in `check.sh` |
+| G02 | P0.4, P4.3 | `3ff552a` | 4 | Database error text (bound parameters, DETAIL rows) withheld from logs; phone scrubber covers common Pakistani formats; observability runbook describes the JobRunner |
+| G03 | P1.1 | `6a67962` | 5 | Auth runbook matches code (400 for non-JSON); an insecure dev cookie only with loopback origins; Set-Cookie attribute test; logout reports failure |
+| G04 | P1.2, P1.4, P3.1, P3.2 | `a235a61` | 13 | URL screening refuses short or encoded private IP hosts and more secret parameters; crafted cursors give 400; expired verbatim excerpts withheld at render; Unicode-safe claim quoting; deferral default no longer a fixed date; interrupted-migration and cross-org FK tests |
+| G05 | P1.3 | `9beb36c` | 6 | Publication screens dependencies, exclusions and audience; future-dated evidence refused; DB pins one published revision per offer and same-offer pointers (migration 0030) |
+| G06 | P1.5 | `21dbd7f` | 8 | Runner claims one job at a time, publishes after jobs, honours a hanging Redis; production-worker request-id tests; schema-version 409 and unknown-type refusal tests; contract and runbook |
+| G07 | P2.1, P2.2, P5.1 | `3d3e317` | 17 | Descriptor quota enforced; TTL validated before storing; pages validated through `SourcePage`; total per-request deadline in the egress client; Overpass malformed payloads fail safely; CSV formula guard after NFKC; concurrent-ingest lock |
+| G08 | P2.3, P2.4 | `68f05b0` | 14 | Twin-link undo checks the right source; confirm checks rights (OSM review active); decision evidence stored (migration 0031); rejected listings stay rejected; admission and identity linking in one transaction; orphaned discovery runs end `worker_lost` |
+| G09 | P3.1, P3.2, P3.4 | `201455e`, `1baa01d` | 14 | Descriptor permission re-checked at store; claim budget survives a crash retry; hidden HTML dropped; brief clock read under the lock; revoked rights and campus links under review (`revoked`/`held`) demote facts; withdrawn rights never lift an exclusion or deferral |
+| G10 | P3.3, P3.4 | `41f4fdc`, `ab8d7be` | 17 | Unverified in-force deferral blocks `contact_now` (rubric `school-qualification-1.1`); identity in the digest; strong-delivery override needs a published offer; evaluation gate honours known failures and 90-day expiry; sample manifest exposed; reasons redacted; runs and items DB-immutable (migration 0032) |
+| G11 | P4.1, P4.2, P4.4 | `b08a3c4`, `c31b94d` | 13 | Campaign audit trail in API and UI; approval capped at the preview; padded names give 400; draft verifier catches price, discount, timeline, deficiency wording and zero-width characters; attribution and campus checks for observations; typed TEMPLATE_UNAVAILABLE; edit form fixes |
+| G12 | P4.3, P4.4, P4.5 | `c89230d`, `da33324` | 12 | `+92 (0)3xx` canonicalizes to one identity; opt-outs reach contacts across a key rotation; dry runs see mid-run pause, cancel, exclusion and archive per item; content approval goes stale on assessment change; downgrade-refusal test for 0016; doc drift |
+| G13 | P5.1–P5.4 | `25827c8` | 17 | 5xx without a readable Graph error is `indeterminate`, not retriable; malformed signed bodies never 500 and never lose a sibling STOP; status projection by provider time; stranded pending backlog resumed on requeue; a parked STOP still suppresses; revoked or unconfigured bindings are unmapped; body-read timeout |
+| G14 | P5.3–P5.5 | `b2f6a39` | 20 | Test-send and pilot confirms re-check suppression, revocation, caps and conversation state under row locks after the Meta read; one send per approval and the 7-day contact gap at pilot confirm; honest delivery labels; denials and expiries audited; inbox unread order by projection position (migration 0033); `meta_app_permissions` attestation |
+| G15 | P5.4, P6.1 | `83b6df9` | 10 | `intent-rules-1.3`: an injection cue or language guess never drops opt-out or escalation flags; the classifier never raises on padded or repeated text; observations store offsets, not message text; quote/report heuristic fixed; inbox shows reason codes and review flags (composer `reply-rules-1.4`) |
+
+**Merge notes:**
+- **Conflicts.** Seven merges conflicted and were resolved by the orchestrator. Most were docs, imports and the migrations' HEAD constant. One was a semantic merge in `app/whatsapp/inbox.py`: G12's suppression across rotated keys and G13's parked-STOP suppression now share `_stop()`, so a parked STOP also reaches a contact stored under an older key. The audit details carry both `source` and `key_id`.
+- **Migrations.** The four new migrations were renumbered into one chain: `0030_offer_revision_pointer_integrity`, `0031_identity_decision_evidence`, `0032_evidence_eval_immutable`, `0033_inbox_projection_order` (HEAD `0033`).
+- **Signature changes.** `signal_service.evidence()` now takes `now`, and `resolution.decide()` now takes `settings`. Callers were updated.
+
+**Disputed findings:**
+- **D0** (research run reports `completed` when nothing was researched) was real. The orchestrator fixed it: rights-skipped sources now count in the run status. All skipped or failed gives `failed` with that `error_code`; some processed gives `partial`. A crash retry that can now fetch a source an earlier attempt recorded as failed or skipped keeps the recorded outcome, because observations are write-once (found by the merge review; new test `test_research_07_a_source_that_failed_before_a_crash_is_not_counted_as_researched_on_retry`). RESEARCH-05 tests and `docs/contracts/research.md` were updated.
+- **D1 and D3** are owner decisions (below).
+- **D2** (suppression after key rotation) was fixed by G12.
+- **D4** (plaintext intent evidence excerpts) was fixed by G15.
+
+### Owner decisions (not implemented; the safe default applies until decided)
+
+Each item is also recorded as a proposed amendment in the ADR named. No ADR Status line was changed.
+
+| # | Finding | Question | Safe default in force |
+|---|---|---|---|
+| 1 | F058 (P2.2) | Should operator CSV seed rows expire after the descriptor's 365 days? | Contract still says none; descriptor and UI say 365 days |
+| 2 | F073, F061 (P2.4, ADR-015) | Should there be an audited correction path for discovery review decisions, and should undoing a twin link reopen the listing? | Decisions stay final; archive a mistaken account |
+| 3 | F084 (P3.1, ADR-016) | Is the 25-claim cap per run (as implemented) or per account (as the prompt says)? | Per run |
+| 4 | F080 (P3.1) | Should expired verbatim excerpts be purged from append-only tables? | Withheld at render; rows kept |
+| 5 | F102 (P3.4, ADR-019) | Must the 90% threshold also bind the baseline that a post-remediation run follows? | Gate stays closed in production until the real EVAL-07 audit |
+| 6 | F118, F119, D1 (P4.1, ADR-020) | Should a paused fixture campaign be resumable, should `district` filter, and should approve refresh a stale member? | Paused is terminal; district is a label; a stale member stays blocked |
+| 7 | T0 (P4.3, ADR-022) | Should signed inbound fixtures carry relative times? | Absolute; the fixture service window is closed on the real clock (fail closed) |
+| 8 | D3 (P4.3, ADR-022) | Should an opt-in captured before a revocation be refused? | Suppression remains the tool for a real opt-out |
+| 9 | F165 (P5.3, ADR-028) | Should indeterminate test sends get an owner resolve action and block new confirms? | UI says "possibly sent; check before any new preview" |
+| 10 | F180 (P5.5, ADR-030) | How are pilot template parameters bound to the P4.4 approval? | Production stays closed (no production approval exists) |
+| 11 | F146, F156, F157 (P5.1–P5.2, ADR-026/027) | Audited re-bind; terminator connection caps and timeouts; webhook metadata retention | 409, no re-bind; 10 s body-read timeout; keep everything |
+| 12 | F029 (P1.3) | Maximum evidence age at publication? | Future-dated evidence refused; no maximum (proposed 365 days) |
+| 13 | F042 (P1.5, ADR-011) | Producer-side Redis wake-up for faster pickup? | Polling, up to 2 s |
+| 14 | P11 login budgets (ADR-010) | Per-client login budgets behind the web proxy? | One shared fail-closed bucket; keep the web port on loopback |
+| 15 | P6.1 legacy rows, sealed-text sweep (ADR-031, ADR-029) | Scrub quoted text from `intent-rules-1.0`–`1.2` observations; add a periodic retention sweep | Legacy text no longer served; purge runs on processing or rebuild |
+
+**Already owner-blocked (unchanged):**
+- LIVE-10 (P2.2);
+- the live research canary (P3.1);
+- EVAL-07 (P3.4);
+- WATEST-10 (P5.3);
+- production NO_GO (P5.5);
+- INTENT-07 human review and the INTENT-08 fresh blind measurement for `intent-rules-1.3` (P6.1);
+- acceptance of the Proposed ADRs: ADR-026–ADR-034, and the amendments to ADR-001, ADR-010, ADR-011, ADR-014–ADR-020, ADR-022 and ADR-028–ADR-031 added by this pass.
+
+### Ledger corrections (append-only; each supersedes the row named)
+
+- **P0.1, line ~65 (F006):** `markdownlint` and `shfmt` were never added. P0.3 did not take them over, and they remain **not-run**. ShellCheck (now pinned at 0.9.0 by image digest) covers shell scripts; Markdown is unlinted.
+- **P0.2, row ~139 (F009):** the missing-runtime negative path was observed on 2026-12-09. `env -i PATH=/usr/bin:/bin bash scripts/smoke-local.sh` printed `ERROR docker is required` and exited 2; `recovery-local.sh` did the same.
+- **P0.2, line ~158 (F008):** the web build context was a denylist, not allowlist-style. Its root-anchored `.env*` missed nested env files, and the API allowlist re-included `app/.env` and `tests/.env`. G01 adds `**/.env*` to both contexts.
+- **P0.4, A7 row ~293 (F011):** production-worker evidence is `test_jobs.py::test_runner_binds_the_enqueuing_request_id_for_exactly_one_job` and `::test_a_failing_job_does_not_leak_its_request_id_into_the_next_job`. `test_trace_context.py` covers only the dormant RQ TracingMixin.
+- **P0.4, negative-path row ~300 (F015):** Alembic CLI output is plain text from `alembic.ini`'s formatter, not `JsonFormatter`. The runbook says so now.
+- **P1.1, line ~425 (F021):** `test_auth.py` had 44 tests at P1.1, not 52.
+- **P1.2, line ~485 (F024):** the interrupted migration is now exercised by `test_migrations.py::test_interrupted_migration_rolls_back_and_can_be_retried`.
+- **P1.3, line ~577 (F033):** markup and control or bidi characters in a claim summary are rejected. Plain-text instructions are accepted as owner-published data, and downstream generators treat them as untrusted. "Expired" (F029) means a retired revision plus refusal of future-dated evidence.
+- **P1.4:**
+  - **line ~680 (F038):** the 503 test covers a database unavailable at request start. Loss mid-request is **not-run**.
+  - **line ~648 (F040):** recorded decisions: the UI omits city and vertical filters while only Lahore and `schools` exist; oversized limits return 422 (FastAPI query validation); create takes the vertical slug.
+  - **line ~673 (F037):** the 0005 FKs and CHECKs are covered by `test_accounts.py::test_correction_recorder_and_audit_links_fail_across_orgs_in_the_database`.
+- **P2.2, line ~2224:** the egress bound is now a **25 s total per-request deadline** (15 s for the Graph client), not 25 s connect + 25 s read.
+- **P2.3, IDENTITY-04 row ~1112 (F065):** shared-domain evidence is matcher-level gold cases 10, 11 and 27 only. No stored suggestion can carry a domain reason.
+- **P5.1, section ~2303 (F149):**
+  - P5.1 commit `229fd5a` changed 30 files: migration 0020, `egress/https_client.py`, `whatsapp/{config,contracts,models,service,transport}.py`, `tests/unit/test_whatsapp_transport.py`, `tests/integration/test_whatsapp_connections.py`, ADR-026, `docs/contracts/whatsapp.md`, `compose.yaml` and the test scripts.
+  - No `check.sh` exit status was recorded at P5.1 time. The executed evidence is the later audit's `check.sh` exit 0 at `e225929` and the gates below.
+- **P5.4:**
+  - **INBOX-08 row ~2597 (F173):** contact creation for an active test recipient is refused with 409. After the recipient is revoked, the thread stays `test_recipient` with conflict `matches_sourced_contact`. That case is now asserted in `test_inbox_03_08_…`.
+  - **e2e seeding, line ~2599 (F174):** e2e inbox seeding uses the post-verification receive path, not signed webhooks. Signature checks are covered by the API webhook tests. The script and spec comments now say so.
+- **P6.1, section ~2743 (F192, F185–F190):**
+  - **Changed files:** `app/intent/` (classifier, service, models), migration `0025_intent_observations`, `tests/unit/test_intent.py`, `tests/integration/test_intent.py`, `tests/fixtures/intent/*`, ADR-031 and the annotation guidelines.
+  - **Rollback:** downgrade below 0025 now first passes 0033–0026.
+  - **Dataset:** `gold_v1.jsonl` sha256 `bb457e9bee6db8ffbc6b21e589d201c025532a262da27b8bee313e3f7924e24e`. ADR-031 is **Proposed**.
+  - **INTENT-03 and INTENT-05** were not true for `intent-rules-1.2`: an injection cue could drop safety flags, and padded text could raise. They hold from `intent-rules-1.3`.
+  - **INTENT-08** stays BLOCKED_QUALITY. The manifest still records the 1.2 measurement, and 1.3 has no fresh blind measurement. The P6.4 pin `P61_FLAG_MISSES` is unchanged, and the four P6.1 misses remain.
+- **Time bombs:**
+  - **CSV seed review (T1):** the date expires 2027-10-23. A warning test now fails from 2027-09-23. This is a remaining blocker for the owner.
+  - **Web review-deferral default (T2):** fixed, now today + 90 days.
+  - **Eligibility fixture window (T0):** owner decision 7.
+  - **Missing ledger entry for `9fa2a24` (T3):** recorded in the P6.4 review section above. P0.3 A2 is closed by run `48141865371`.
+
+**Not acted on:** non-blocking reviewer notes (e2e for the campaign edit form and paging, `documents._drop_hidden` edge cases, audit-trail ordering ties) are follow-ups, not defects shown to cause wrong behaviour.
+
+### Gate commands (final merged tree)
+
+| Command | Outcome |
+|---|---|
+| Per-group runs inside each worktree (ruff, mypy, unit, targeted `scripts/test-integration.sh`, web lint, typecheck and test where changed) | Recorded in each group's report. Each fixer showed its new tests fail without the fix (reverted-code or mutation runs) |
+| `bash scripts/check.sh` on the first merged tree | API all PASS (unit + contract 965, integration 667). **FAILED:** web typecheck and build (a G10 test fixture lacked G04's new `evidence_excerpt_withheld_reason`), and e2e INBOX-10 after restart (G15 nests an evidence list inside each timeline entry, so the count of 4 saw 8). Both are fixed in tests only |
+| `bash scripts/test-integration.sh tests/integration/test_research.py tests/integration/test_inbox.py` (after D0, the retry fix and the F173 test) | 34 passed |
+| `bash scripts/check.sh` on the final tree | **All checks passed:** verify-setup 16/0, ShellCheck 0.9.0 (pinned image), unit + contract 965, web 12 files / 50 tests, build, integration **668 passed**, e2e **42 + 14 passed** |
+| Not run | Live Meta, Overpass and website calls (forbidden); a fresh blind intent measurement for `intent-rules-1.3` (INTENT-08, needs a new independent blind set) |
+
+**Status after this pass:**
+- The subphase table at the top now lists P2.2–P6.4. No subphase changed state: every blocked item is still owner-blocked, as listed above.
+- P6.4 remains stopped for human review.
+- `HERMECIOUS_LIVE_OUTBOUND_ENABLED` stays false, and no send path was added or loosened.
+- **Dev stack:** a running development database at 0029 needs `alembic upgrade head` to reach 0033.

@@ -37,7 +37,7 @@ Each claim carries:
 | `partial_reason: char_budget` | The run's normalized-character budget was spent; later sources were not fetched |
 | `partial_reason` holding a fetch error (`rate_limited`, `unavailable`) | Some sources failed while others were processed |
 | `error_code` holding a fetch error | Every source failed |
-| `skipped` (per source) | A rights refusal; the run itself can still be `completed` |
+| `skipped` (per source) | A rights refusal. A skipped source counts like a failed one in the run status: every source skipped or failed gives `failed` with that `error_code`; some processed and some skipped gives `partial` with the skip reason. A run never reports `completed` for a source it did not research (audit D0, 2026-12-09) |
 
 ## Limits
 

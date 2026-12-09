@@ -109,8 +109,9 @@ with factory() as db:
     db.commit()
 print("seeded synthetic users")
 PY
-# P5.4: synthetic *signed* inbound WhatsApp messages through the real P5.2 receive path (contract_test binding,
-# no Meta connection; the stack's worker processes them). Zero-filled numbers only.
+# P5.4: synthetic inbound WhatsApp messages through the P5.2 *post-verification* receive path
+# (app.whatsapp.inbox.receive; the HMAC check lives in the webhook route and is not exercised here, see audit F174).
+# contract_test binding, no Meta connection; the stack's worker processes them. Zero-filled numbers only.
 compose run --rm --no-deps -T -e E2E_RUN_ID api python - <<'PY' || { echo "ERROR inbox seeding failed"; exit 2; }
 import json, os, time, uuid
 
@@ -178,7 +179,7 @@ with factory() as db:
     body["entry"][0]["changes"][0]["value"]["messages"] = known
     counts = inbox.receive(db, settings=settings, now=clock.now(), raw=json.dumps(body).encode(), request_id=None)
     assert counts["accepted"] == 2, counts
-print("seeded synthetic signed inbound messages")
+print("seeded synthetic inbound messages (post-verification path)")
 PY
 
 cd "$root/apps/web" || exit 2

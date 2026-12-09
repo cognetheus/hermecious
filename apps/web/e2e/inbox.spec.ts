@@ -2,8 +2,8 @@ import { expect, test } from "@playwright/test";
 
 import { login } from "./helpers";
 
-// INBOX-10 (P5.4): the read-only WhatsApp inbox over signed synthetic inbound messages seeded by scripts/test-e2e.sh
-// through the real P5.2 receive path. No reply/send surface exists, markup in a message is inert text, and no
+// INBOX-10 (P5.4): the read-only WhatsApp inbox over synthetic inbound messages seeded by scripts/test-e2e.sh
+// through the P5.2 post-verification receive path (signature checking is covered by the API webhook tests). No reply/send surface exists, markup in a message is inert text, and no
 // request ever leaves for Meta.
 
 test.describe.configure({ mode: "serial" });
@@ -84,6 +84,7 @@ test("INBOX-10 the timeline and review state survive an api/web restart @after-r
   const row = page.getByRole("list", { name: "Conversations" }).getByRole("listitem").filter({ hasText: SENDER });
   await expect(row).toContainText("reviewed");
   await row.getByRole("link", { name: "Unmatched WhatsApp contact" }).click();
-  await expect(page.getByRole("list", { name: "Timeline" }).getByRole("listitem")).toHaveCount(4);
+  // Top-level entries only: an intent note nests its own evidence list (audit G15).
+  await expect(page.getByRole("list", { name: "Timeline" }).locator(":scope > li")).toHaveCount(4);
   await expect(page.getByText("All messages reviewed.")).toBeVisible();
 });

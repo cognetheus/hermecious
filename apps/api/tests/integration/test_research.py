@@ -265,7 +265,9 @@ def test_research_05_revoked_or_expired_rights_store_and_publish_nothing(
     detail = finished(app, client, run_id)
     assert detail["observations"][0]["status"] == "skipped"
     assert detail["observations"][0]["reason_code"] == "source_rights_expired"
-    assert detail["claims"] == [] and detail["status"] == "completed"
+    assert detail["claims"] == []  # nothing was researched, so the run never reports success (audit D0)
+    expected = ("failed", "source_rights_expired", 0)
+    assert (detail["status"], detail["error_code"], detail["sources_processed"]) == expected
 
     clock.advance(timedelta(days=-60))
     client.cookies.clear()
@@ -320,6 +322,7 @@ def test_research_05_withdrawn_or_narrowed_descriptor_stores_and_publishes_nothi
         skipped = finished(app, client, run_id)
         assert (skipped["observations"][0]["status"], skipped["observations"][0]["reason_code"]) == ("skipped", reason)
         assert skipped["claims"] == [] and count(app, ResearchClaim, run_id=uuid.UUID(run_id)) == 0
+        assert (skipped["status"], skipped["error_code"]) == ("failed", reason)  # not "completed" (audit D0)
         refused = start(client, operator, account, johar)  # and scheduling refuses it from now on
         assert refused.status_code == 400 and reason in refused.json()["error"]["message"]
 
@@ -488,6 +491,30 @@ def test_research_07_crash_retry_keeps_the_run_claim_budget(
     assert (detail["status"], detail["claims_proposed"]) == ("completed", 3)
     assert count(app, ResearchClaim, run_id=uuid.UUID(run_id)) == 3  # the retry added nothing past the budget
     assert detail["usage"]["abstained"].get("claim_limit_reached", 0) >= 1
+
+
+def test_research_07_a_source_that_failed_before_a_crash_is_not_counted_as_researched_on_retry(
+    app: FastAPI, client: TestClient, org: Org, operator: str, fetcher: Any, clock: FixedClock
+) -> None:
+    """Observations are write-once: a retry that could now fetch a source recorded as failed keeps the failure."""
+    account = org.account("Crescent Valley Grammar School (Synthetic)", "Johar Town", JOHAR, RAVI)
+    fetches = {"n": 0}
+
+    def fail_then_crash(_source_key: str) -> None:  # sources run in id order
+        fetches["n"] += 1
+        if fetches["n"] == 1:
+            raise documents.DocumentError("unavailable")
+        if fetches["n"] == 2:
+            raise RuntimeError("worker crashed after the first source's failure committed")
+
+    fetcher({}, on_fetch=fail_then_crash)
+    run_id = start(client, operator, account, org.source(JOHAR), org.source(RAVI)).json()["id"]
+    assert [o.status for o in worker(app).run_once()] == ["retry_wait"]
+    clock.advance(timedelta(minutes=5))
+    assert [o.status for o in worker(app).run_once()] == ["succeeded"]  # the retry can fetch both sources
+    detail = client.get(f"/api/v1/research-runs/{run_id}").json()
+    assert (detail["status"], detail["partial_reason"], detail["sources_processed"]) == ("partial", "unavailable", 1)
+    assert sorted(o["status"] for o in detail["observations"]) == ["failed", "processed"]
 
 
 def test_research_06_spent_character_budget_stops_the_run_as_partial(

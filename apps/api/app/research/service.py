@@ -333,6 +333,7 @@ def _execute(db: Session, ctx: job_registry.JobContext, run_id: uuid.UUID) -> di
     failures: list[str] = []
     abstained: dict[str, int] = {}
     processed = 0
+    skipped: list[str] = []  # rights refusals: never researched, so they must show in the run status
     stopped: str | None = None
 
     for source_id in run.source_record_ids:
@@ -370,7 +371,20 @@ def _execute(db: Session, ctx: job_registry.JobContext, run_id: uuid.UUID) -> di
                 observation |= {"status": "processed", "reason_code": None, "content_sha256": doc.sha256,
                                 "normalized_chars": len(doc.text), "truncated": doc.truncated,
                                 "language": doc.language, "retrieved_at": raw.retrieved_at}  # fmt: skip
+        if reason is not None:
+            skipped.append(reason)
         observation_id = _upsert_observation(db, org, run_id, sid, source, observation, now)
+        if doc is not None and observation_id is None:
+            # A crashed earlier attempt already recorded this source as failed or skipped, and observations are
+            # write-once: honour the recorded outcome so the run status never counts the source as researched.
+            recorded = db.execute(
+                select(ResearchObservation.status, ResearchObservation.reason_code).where(
+                    ResearchObservation.organization_id == org, ResearchObservation.run_id == run_id,
+                    ResearchObservation.source_record_id == sid,
+                )
+            ).one_or_none()  # fmt: skip
+            if recorded is not None:
+                (failures if recorded.status == "failed" else skipped).append(recorded.reason_code or "unknown")
         if doc is not None and source is not None and observation_id is not None:
             result = extract.extract(doc.text, limit=claims_left)
             for key, value in result.abstained.items():
@@ -393,18 +407,18 @@ def _execute(db: Session, ctx: job_registry.JobContext, run_id: uuid.UUID) -> di
         status, partial = "cancelled", "cancelled"
     elif stopped is not None:
         status, partial = "partial", stopped
-    elif failures and processed == 0:
-        status, partial = "failed", failures[0]
-    elif failures:
-        status, partial = "partial", failures[0]
+    elif (failures or skipped) and processed == 0:  # nothing was researched: never report success
+        status, partial = "failed", (failures + skipped)[0]
+    elif failures or skipped:
+        status, partial = "partial", (failures + skipped)[0]
     else:
         status, partial = "completed", None
     return _finish(
         run, status, now, sources_processed=processed, sources_failed=len(failures), claims_proposed=proposed,
         claims_abstained=sum(abstained.values()), partial_reason=partial,
-        error_code=failures[0] if status == "failed" else None,
+        error_code=partial if status == "failed" else None,
         usage_json={"seconds": round(MONOTONIC() - started, 3), "chars": budget.max_chars - chars_left,
-                    "abstained": dict(sorted(abstained.items())), "failures": failures},
+                    "abstained": dict(sorted(abstained.items())), "failures": failures, "skipped": skipped},
     )  # fmt: skip
 
 

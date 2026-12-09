@@ -38,6 +38,7 @@ function fact(id: string, overrides: Partial<Fact> = {}): Fact {
     is_stale: false,
     is_current: true,
     evidence_excerpt: null,
+    evidence_excerpt_withheld_reason: null,
     source: {
       id: "s-1",
       provider: "first_party_website",
