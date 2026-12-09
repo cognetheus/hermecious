@@ -64,6 +64,17 @@ class Conversation:
         assert made.status_code == 201, made.text
         self.proposal = made.json()["id"]
 
+    def redraft(self, wamid: str, body: str) -> None:
+        """The correspondent writes again; the new message gets its own grounded draft."""
+        inbound(self.client, wamid, sender=KNOWN, body=body)
+        drain(self.app)
+        entries = self.client.get(f"{API}/threads/{self.thread}").json()["entries"]
+        (newer,) = [e["id"] for e in entries if e["id"] != self.message]
+        made = self.client.post(f"{API}/messages/{newer}/reply-proposals", json={},
+                                headers=mutation_headers(self.operator))  # fmt: skip
+        assert made.status_code == 201, made.text
+        self.message, self.proposal = newer, made.json()["id"]
+
     def state(self, client: TestClient | None = None) -> dict[str, Any]:
         found: dict[str, Any] = (client or self.client).get(f"{API}/threads/{self.thread}/ownership").json()
         return found
@@ -295,8 +306,12 @@ def test_owner_07_suppression_kill_switch_live_gate_and_stale_drafts_outrank_age
 ) -> None:
     conv.to_agent()
     generation = conv.state()["owner_generation"]
-    allowed = conv.check(conv.enqueue(), generation)
+    baseline = conv.enqueue()
+    allowed = conv.check(baseline, generation)
     assert allowed.allow, allowed.reasons  # the baseline: everything holds
+    with db(app) as session:  # the provider refuses it, so the draft has no live attempt and may be checked again
+        assert fence.submit(session, org=conv.org.id, attempt_id=baseline, transport=FakeTransport("rejected"),
+                            now=app.state.clock.now()) == "rejected"  # fmt: skip
     assert not (d := conv.check(conv.enqueue(), generation, live(app, outreach_kill_switch=True))).allow
     assert "kill_switch_engaged" in d.reasons
     assert not (d := conv.check(conv.enqueue(), generation, app.state.settings)).allow  # test env: gate closed
@@ -335,14 +350,20 @@ def test_owner_08_10_submitted_before_takeover_is_kept_and_queued_after_is_denie
     conv.run("release_to_agent", reason="agent_release_approved")
     remembered = conv.check(conv.enqueue(), generation)  # a caller still holding the pre-takeover generation
     assert not remembered.allow and remembered.reasons == ["owner_generation_mismatch"]
+    generation = conv.state()["owner_generation"]
+    again = conv.check(conv.enqueue(), generation)  # the same draft, under a fresh key, after it was accepted
+    assert not again.allow and again.reasons == ["draft_already_dispatched"]  # one send per draft (fence 1.2)
+    conv.redraft("wamid.SYNOWNER0003", "fees ka hisaab kitab bhi hota hai?")
     late = conv.enqueue()
-    assert conv.check(late, conv.state()["owner_generation"]).allow
+    assert conv.check(late, generation).allow
     timeout = FakeTransport(timeout=True)
     with db(app) as session:
         assert fence.submit(session, org=conv.org.id, attempt_id=late, transport=timeout,
                             now=app.state.clock.now()) == "indeterminate"  # fmt: skip
         with pytest.raises(Conflict):  # an indeterminate attempt is never resubmitted
             fence.submit(session, org=conv.org.id, attempt_id=late, transport=timeout, now=app.state.clock.now())
+    retry = conv.check(conv.enqueue(), generation)  # nor resent under a new key
+    assert not retry.allow and retry.reasons == ["draft_already_dispatched"]
     assert len(timeout.calls) == 1 and no_egress == []
     with db(app) as session:
         assert session.scalar(select(func.count()).select_from(Contact)) == 1  # no contact was invented
@@ -409,3 +430,114 @@ def test_p64_finding_a_newer_inbound_message_stops_an_older_queued_draft(
     decision = conv.check(queued, generation)
     assert not decision.allow and decision.reasons == ["newer_inbound_message"]
     assert conv.attempt(queued).state == "denied"
+
+
+# --- P6.4 review findings (dispatch-fence-1.2, ownership-1.1) ------------------------------------------------------
+
+
+def test_p64_review_one_live_attempt_per_draft_even_when_two_checks_race(
+    app: FastAPI, conv: Conversation, approved: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conv.to_agent()
+    generation = conv.state()["owner_generation"]
+    first, second, third = conv.enqueue(), conv.enqueue(), conv.enqueue()
+    assert conv.check(first, generation).allow
+    sequential = conv.check(second, generation)
+    assert not sequential.allow and sequential.reasons == ["draft_already_dispatched"]
+    # A racing final check that read the state before `first` committed passes every check; the database refuses it.
+    monkeypatch.setattr(fence, "_reasons", lambda *args, **kwargs: [])
+    raced = conv.check(third, generation)
+    assert not raced.allow and raced.reasons == ["draft_already_dispatched"]
+    assert conv.attempt(third).state == "denied" and conv.attempt(third).deny_reason == "draft_already_dispatched"
+    with db(app) as session, pytest.raises(DBAPIError):
+        session.execute(text("UPDATE dispatch_attempts SET state = 'accepted' WHERE id = :id"), {"id": second})
+        session.commit()
+
+
+def test_p64_review_submit_claims_the_attempt_so_a_crash_or_a_second_caller_never_transmits_again(
+    app: FastAPI, conv: Conversation, approved: None
+) -> None:
+    conv.to_agent()
+    attempt = conv.enqueue()
+    assert conv.check(attempt, conv.state()["owner_generation"]).allow
+
+    class Crash(FakeTransport):
+        def submit(self, attempt_id: uuid.UUID) -> str:
+            self.calls.append(attempt_id)
+            assert conv.attempt(attempt).state == "indeterminate"  # claimed before the network call
+            raise RuntimeError("worker killed mid-call")
+
+    crash = Crash()
+    with db(app) as session, pytest.raises(RuntimeError):
+        fence.submit(session, org=conv.org.id, attempt_id=attempt, transport=crash, now=app.state.clock.now())
+    retry = FakeTransport("accepted")
+    with db(app) as session, pytest.raises(Conflict):
+        fence.submit(session, org=conv.org.id, attempt_id=attempt, transport=retry, now=app.state.clock.now())
+    assert crash.calls == [attempt] and retry.calls == [] and conv.attempt(attempt).state == "indeterminate"
+
+
+def test_p64_review_an_opt_out_still_waiting_in_the_inbox_stops_the_older_draft(
+    app: FastAPI, conv: Conversation, approved: None
+) -> None:
+    conv.to_agent()
+    queued = conv.enqueue()
+    inbound(conv.client, "wamid.SYNOWNER0004", sender=KNOWN, body="STOP", minutes_ago=1)  # received, not processed
+    decision = conv.check(queued, conv.state()["owner_generation"])
+    assert not decision.allow and decision.reasons == ["newer_inbound_unprocessed"]
+
+
+def test_p64_review_a_draft_from_before_a_contact_key_rotation_is_refused(
+    app: FastAPI, conv: Conversation, approved: None
+) -> None:
+    conv.to_agent()
+    current = app.state.settings.contact_hmac_secrets.get_secret_value()
+    rotated = live(app, contact_hmac_secrets=SecretStr("rot2:" + "r" * 40 + "," + current))
+    decision = conv.check(conv.enqueue(), conv.state()["owner_generation"], rotated)
+    assert not decision.allow and decision.reasons == ["sender_key_rotated"]
+
+
+def test_p64_review_an_operator_cannot_undo_an_owner_block_by_taking_over(
+    app: FastAPI, conv: Conversation, owner: tuple[TestClient, str]
+) -> None:
+    owner_client, csrf = owner
+    assert conv.run("block", client=owner_client, csrf=csrf, reason="manual").status_code == 200
+    assert conv.run("takeover", reason="operator_takeover").status_code == 403
+    assert conv.run("assign", reason="manual", assignee_id=None).status_code in (403, 409)
+    assert conv.state()["state"] == "blocked"
+    taken = conv.run("takeover", client=owner_client, csrf=csrf, reason="operator_takeover")
+    assert taken.status_code == 200 and taken.json()["state"] == "human_owned"  # an owner may reclaim it
+
+
+def test_p64_review_reused_idempotency_keys_conflict_instead_of_answering_or_failing(
+    app: FastAPI, conv: Conversation, approved: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conv.to_agent()  # an attempt exists only for a thread with an ownership row
+    conv.enqueue(key="att-shared-0001")
+    with db(app) as session, pytest.raises(Conflict):
+        connection = session.scalar(text("SELECT id FROM provider_connections LIMIT 1"))
+        fence.enqueue(session, org=conv.org.id, thread_id=uuid.UUID(conv.thread),
+                      reply_proposal_id=uuid.UUID(conv.proposal), contact_id=uuid.UUID(conv.contact),
+                      connection_id=connection, purpose="marketing", trace_id="trace-test",
+                      idempotency_key="att-shared-0001", now=app.state.clock.now())  # fmt: skip
+    # Ownership: the same key commits concurrently for another thread between our check and our commit.
+    inbound(conv.client, "wamid.SYNOWNER0005", sender="920000000555", body="hello")
+    drain(app)
+    other = next(t["id"] for t in conv.client.get(f"{API}/threads").json()["items"] if t["id"] != conv.thread)
+    other_revision = conv.client.get(f"{API}/threads/{other}/ownership").json()["revision"]
+    real_task = conversations._active_task
+    fired: list[int] = []
+
+    def racing(db_session: Any, thread_id: uuid.UUID) -> Any:
+        if not fired:
+            fired.append(1)
+            body = {"command": "pause", "expected_revision": other_revision, "reason": "manual",
+                    "idempotency_key": "own-race-0001"}  # fmt: skip
+            raced = conv.client.post(f"{API}/threads/{other}/ownership", json=body,
+                                     headers=mutation_headers(conv.operator))  # fmt: skip
+            assert raced.status_code == 200, raced.text
+        return real_task(db_session, thread_id)
+
+    monkeypatch.setattr(conversations, "_active_task", racing)
+    loser = conv.run("pause", key="own-race-0001", reason="manual")
+    assert loser.status_code == 409, loser.text
+    assert conv.state()["state"] == "agent_owned"  # the losing command changed nothing

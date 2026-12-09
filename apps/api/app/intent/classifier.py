@@ -464,3 +464,9 @@ def observe(text: str, *, message_id: str, now: datetime, content_state: str = "
         "model_version": None, "prompt_version": None, "classified_at": now.isoformat(),
     }  # fmt: skip
     return IntentObservation.validated(payload, text if content_state == "available" else "")
+
+
+# Shared with the P6.2 proposer's own opt-out backstop (reply-rules-1.2), so both layers read negation and quotation
+# the same way. Behaviour of this classifier is unchanged.
+NEGATED_STOP = _NEGATED_STOP
+quoted = _quoted

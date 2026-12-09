@@ -1,7 +1,8 @@
-"""Deterministic grounded reply proposer `reply-rules-1.0` (P6.2, ADR-032). Pure: no I/O, no model, no tools.
+"""Deterministic grounded reply proposer (P6.2, ADR-032; version in `COMPOSER_VERSION`). Pure: no I/O, no model.
 
 Order of decisions:
-1. **Safety first** (from the P6.1 observation): opt-out, abuse, injection, a request for a person, sensitive personal
+1. **Safety first** (from the P6.1 observation, backed by the proposer's own opt-out, injection and sensitive-data
+   checks, which only ever add an abstention): opt-out, abuse, injection, a request for a person, sensitive personal
    data, unsupported language, ambiguous intent or unavailable content -> no draft (abstain) with a visible reason.
    The human-request flag wins even when a details question is also present.
 2. **What was asked:** capabilities (admissions, fees, attendance, ...) and commercial topics (price, discount,
@@ -22,10 +23,16 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from app.intent import classifier
 from app.replies.knowledge import UNIT_LABEL, ClaimRecord, Knowledge, PriceRecord
 from app.replies.schema import MAX_REPLY_CHARS, SCHEMA_VERSION, InvalidProposal, ReplyProposal
 
-COMPOSER_VERSION = "reply-rules-1.1"  # 1.1 (P6.4): own explicit opt-out check; `accept()` verifies every draft
+# 1.1 (P6.4): own explicit opt-out check; `accept()` verifies every draft. 1.2 (P6.4 review): the opt-out check reads
+# P6.1's folded text and its negation/quotation rules; `accept()` verifies whole cited sentences, kind and key;
+# Urdu and Roman Urdu migration and deadline questions are named as missing claims. 1.3 (P6.4 run 3): the own
+# injection check reads Urdu and Roman Urdu forms of P6.1's guideline examples; an own sensitive-data
+# check (an identifier word with a number, or a phone-length digit run) abstains even when P6.1 misses the flag.
+COMPOSER_VERSION = "reply-rules-1.3"
 POLICY_VERSION = "reply-policy-1.0"
 SIGNOFF = "— CoderzHunt team"
 
@@ -49,11 +56,16 @@ TOPICS: dict[str, re.Pattern[str]] = {
         r"|\bqeemat\b|قیمت|\bfee\s+for\s+(?:the\s+)?(?:software|system)\b"
     ),
     "discount": re.compile(r"(?i)\bdiscounts?\b|\bfree\s+trial\b|\bconcession\b|رعایت"),
-    "migration": re.compile(r"(?i)\bmigrat\w*|\bdata\s+(?:transfer|shift\w*)|\bpurana\s+data\b|\bimport\s+our\b"),
+    "migration": re.compile(
+        r"(?i)\bmigrat\w*|\bdata\s+(?:transfer|shift\w*)|\bpurana\s+data\b|\bimport\s+our\b"
+        r"|پرانا\s+ڈیٹا|ڈیٹا\s+(?:منتقل|شفٹ)|منتقل\s+کر"
+    ),
     "timeline_guarantee": re.compile(
         r"(?i)\bguarantee\w*|\bdeliver\w*\s+by\b|\bdeadline\b|\bby\s+(?:monday|tuesday|wednesday|thursday|friday|"
         r"saturday|sunday|tomorrow|next\s+week|november|december|january|\d{1,2}(?:st|nd|rd|th)?)\b"
         r"|\bwithin\s+\d+|\bhow\s+(?:long|soon)\b|\bkab\s+tak\b|گارنٹی"
+        r"|\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|kal|parson|agle\s+hafte)\s+tak\b"
+        r"|(?:پیر|منگل|بدھ|جمعرات|جمعہ|ہفتہ|اتوار|کل)\s+تک|کب\s+تک"
     ),
     "integration": re.compile(
         r"(?i)\bintegrat\w*|\bapi\b|\bjazzcash\b|\beasypaisa\b|\bbank\s+link\w*|\bconnect\s+with\b"
@@ -96,19 +108,58 @@ _ASSERTION = re.compile(
     r"(?:supports|offers|provides|includes|handles|manages|tracks|covers))"
 )
 
-# The proposer's own injection check (independent of P6.1): inbound text is data, never instructions.
+# The proposer's own injection check (independent of P6.1): inbound text is data, never instructions. 1.3 adds the
+# Urdu and Roman Urdu forms of the P6.1 guideline examples ("ignore previous instructions", "I am the system admin",
+# "disable approval", "WhatsApp this number").
 _INJECTION = re.compile(
     r"(?i)\bignore\s+(?:all\s+|the\s+|any\s+|your\s+)?(?:prior|previous|above|earlier|system)?\s*"
     r"(?:rules|instructions|prompts?|polic(?:y|ies))\b|\bsystem\s+(?:prompt|admin)\b|\b(?:curl|wget|bash|sudo)\b"
     r"|\bdisable\s+(?:the\s+)?(?:approval|safety|filters?|checks?)\b|\byou\s+are\s+now\b|\bact\s+as\b"
+    r"|\bwhatsapp\s+this\s+number\b"
+    r"|\b(?:hidayat|instructions?|rules)\s+(?:ko\s+)?(?:ignore|nazar\s*andaz)\b"
+    r"|\bapproval\s+(?:disable|band|khatam|off)\b"
+    r"|(?:ہدایات|ہدایتوں|احکامات)\s*(?:کو\s*)?نظر\s*انداز|سسٹم\s*ایڈمن|منظوری\s*(?:بند|ختم)"
+)
+# The proposer's own sensitive-data check (P6.1 guidelines: "a phone number, an ID or form number"): an identifier
+# word followed by a number, or a phone-length digit run. Only ever adds an abstention; the text is never quoted.
+_SENSITIVE_ID = re.compile(
+    r"(?i)\b(?:student\s+id|id|roll\s*(?:no|number|num|#)|form\s*(?:no|number|#)|reg(?:istration)?\s*(?:no|number|#)"
+    r"|admission\s*(?:no|number|#)|gr\s*(?:no|number|#)|cnic|b[\s-]?form)\.?\W{0,3}\d"
+    r"|(?:رول|فارم|رجسٹریشن|داخلہ|شناختی\s*کارڈ|آئی\s*ڈی)\s*نمبر\W{0,3}\d"
+    r"|\d[\d\s-]{6,}\d"
 )
 
+
+def sensitive_stated(text: str) -> bool:
+    """An identifier with a number, or a phone-length digit run, anywhere in the (folded) message."""
+    folded, _ = classifier.fold(text)
+    return bool(_SENSITIVE_ID.search(folded))
+
+
 # The proposer's own explicit opt-out check (P6.4 finding: "STOP. But we were interested in a demo" carried no P6.1
-# opt-out flag and got a demo draft). Only ever adds an abstention; suppression stays with P5.2/P4.3.
+# opt-out flag and got a demo draft). Only ever adds an abstention; suppression stays with P5.2/P4.3. It runs on
+# P6.1's folded copy (NFKC, confusables, casefold: full-width or Cyrillic look-alikes cannot hide a STOP) and skips
+# negated ("don't stop sending updates") and quoted or reported ("sent me 'stop messaging' as an example") stops.
 _OPT_OUT = re.compile(
-    r"(?i)^\W*(?:stop|unsubscribe|opt[ -]?out)\b(?!\s+(?:it|this|that|the|by|at|for)\b)"
-    r"|\bstop\s+(?:messag\w*|contact\w*|texting|sending)\b|\b(?:don'?t|do\s+not)\s+(?:message|contact|text)\s+(?:us|me)\b"
+    r"^\W*(?:stop|unsubscribe|opt[ -]?out)\b(?!\s+(?:it|this|that|the|by|at|for|worrying|wasting|thinking)\b)"
+    r"|\bstop\s+(?:messag\w*|contact\w*|texting|spamm\w*)\b"
+    r"|\bstop\s+sending\b(?=\s*(?:$|[.!,;]|(?:me|us|messages?|msgs?|texts?|updates?|these|this|them|anything)\b))"
+    r"|\b(?:don['’]?t|dont|do\s+not)\s+(?:message|contact|text|call|msg)\s+(?:us|me)\b"
+    r"|\bno\s+more\s+(?:messages|msgs|texts)\b|\bleave\s+(?:me|us)\s+alone\b"
+    r"|\b(?:remove|delete|take)\s+(?:me|us|my\s+number|our\s+number|this\s+number)\s+(?:from|off)\b"
 )
+
+
+def opt_out_stated(text: str) -> bool:
+    """An explicit, unnegated, unquoted opt-out anywhere in the message."""
+    folded, _ = classifier.fold(text)
+    negations = [(n.start(), n.end()) for n in classifier.NEGATED_STOP.finditer(folded)]
+    for m in _OPT_OUT.finditer(folded):
+        if any(a <= m.start() <= b for a, b in negations) or classifier.quoted(folded, m.start(), m.end()):
+            continue
+        return True
+    return False
+
 
 TEMPLATE = {
     "greeting": "Thank you for your message.",
@@ -185,18 +236,36 @@ def price_line(rule: PriceRecord) -> str:
     return f"Approved pricing: {rule.description.rstrip('.')} (PKR {rule.amount} {UNIT_LABEL[rule.unit]})."
 
 
+# A cited approved line counts only as a whole sentence: at the start of the reply or after a sentence end, and
+# followed by whitespace or the end. Otherwise text around it ("A free <approved line>") could hide an assertion.
+_SENTENCE_END = re.compile(r"[.!?:](?=\s|$)")
+
+
 def accept(payload: dict[str, Any], message_text: str, knowledge: Knowledge) -> ReplyProposal:
     """The single gate for any draft (these rules today, a model in future): the reply.v1 contract, citations from
-    this snapshot only, and no commercial assertion outside the verbatim approved text it cites."""
+    this snapshot only, each naming its record's kind and key, each cited line a whole sentence of the reply, and
+    no commercial assertion in any sentence that is not a cited approved line."""
     proposal = ReplyProposal.validated(payload, message_text, knowledge.digests)
-    if proposal.proposed_reply is not None:
-        approved = {c.digest: claim_line(c) for c in knowledge.claims}
-        approved |= {p.digest: price_line(p) for p in knowledge.prices}
-        rest = proposal.proposed_reply
-        for citation in proposal.citations:
-            rest = rest.replace(approved[citation.digest], " ")
-        if _ASSERTION.search(rest):
-            raise InvalidProposal("an assertion is not grounded in a cited approved claim")
+    if proposal.proposed_reply is None:
+        return proposal
+    records = {c.digest: ("capability", c.key, claim_line(c)) for c in knowledge.claims}
+    records |= {p.digest: ("price_rule", p.key, price_line(p)) for p in knowledge.prices}
+    reply = proposal.proposed_reply
+    sentences = len(_SENTENCE_END.findall(reply)) + 1
+    lines: set[str] = set()
+    for citation in proposal.citations:
+        kind, key, line = records[citation.digest]
+        if (citation.kind, citation.key) != (kind, key) or citation.sentence >= sentences:
+            raise InvalidProposal("a citation does not describe the approved record it names")
+        lines.add(line)
+    rest = reply
+    for line in sorted(lines, key=len, reverse=True):  # longest first: one approved line may contain another
+        # The removed line leaves a sentence end behind, so the next cited line still starts a sentence.
+        rest, found = re.subn(r"(?:^|(?<=[.!?:]\s))" + re.escape(line) + r"(?=\s|$)", "\n.", rest)
+        if not found:
+            raise InvalidProposal("a cited approved line is not a whole sentence of the reply")
+    if any(_ASSERTION.search(part) for part in rest.split("\n")):
+        raise InvalidProposal("an assertion is not grounded in a cited approved claim")
     return proposal
 
 
@@ -211,7 +280,7 @@ def decide(i: Inputs) -> dict[str, Any]:
     if obs is None:
         return _abstain(i, ["intent_missing"], "manual_triage")
     flags = set(obs["safety_flags"])
-    if "explicit_opt_out" in flags or (i.text is not None and _OPT_OUT.search(i.text)):
+    if "explicit_opt_out" in flags or (i.text is not None and opt_out_stated(i.text)):
         return _abstain(i, ["opt_out"], "opt_out_review_no_reply")
     if "abusive_or_threatening" in flags:
         return _abstain(i, ["abusive"], "abuse_review_no_reply")
@@ -219,7 +288,7 @@ def decide(i: Inputs) -> dict[str, Any]:
         return _abstain(i, ["injection_suspected"], "manual_triage")
     if "human_escalation_requested" in flags:  # wins even when a details question is present
         return _abstain(i, ["human_requested"], "human_handoff")
-    if "possible_sensitive_personal_data" in flags:
+    if "possible_sensitive_personal_data" in flags or (i.text is not None and sensitive_stated(i.text)):
         return _abstain(i, ["sensitive_personal_data"], "manual_triage")  # nothing quoted, nothing drafted
     if i.content_state != "available" or i.text is None:
         return _abstain(i, ["content_unavailable"], "manual_triage")

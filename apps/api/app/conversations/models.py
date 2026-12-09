@@ -158,6 +158,14 @@ class DispatchAttempt(Base):
         CheckConstraint("transport = 'simulation'", name="simulation_only"),  # no real send path exists (P6.3)
         CheckConstraint("purpose IN ('marketing', 'utility', 'service_reply')", name="purpose"),
         Index("ix_dispatch_attempts_thread_state", "thread_id", "state"),
+        # One send per draft (dispatch-fence-1.2): at most one attempt per draft may be submitting or submitted.
+        Index(
+            "uq_dispatch_attempts_live_draft",
+            "organization_id",
+            "reply_proposal_id",
+            unique=True,
+            postgresql_where=text("state IN ('submitting', 'accepted', 'indeterminate')"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)

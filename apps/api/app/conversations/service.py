@@ -1,9 +1,11 @@
 """Conversation ownership commands and handoff tasks (P6.3, ADR-033). Human-only, atomic, idempotent, audited.
 
 Every command runs in one transaction:
-1. lock the conversation's owner row (`FOR UPDATE`) and check `expected_revision`;
-2. check the idempotency key (same key + same request -> the recorded result; a changed request -> 409);
-3. apply the transition; any change of who may send bumps `owner_generation` and **cancels every queued, not yet
+1. lock the conversation's owner row (`FOR UPDATE`);
+2. check the idempotency key (same key + same request -> the recorded result; a changed request or another
+   thread -> 409), then `expected_revision` (a stale revision -> 409);
+3. apply the transition (block, reopen and any authority change of a blocked conversation are owner-only); any
+   change of who may send bumps `owner_generation` and **cancels every queued, not yet
    submitted dispatch attempt** in the same commit (fence);
 4. append the event and the audit, and commit.
 
@@ -20,6 +22,7 @@ from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.accounts import management
@@ -37,7 +40,7 @@ from app.core.clock import Clock
 from app.core.errors import Conflict, Forbidden, NotFound, Unprocessable
 from app.inbox.models import InboxThread
 
-OWNERSHIP_VERSION = "ownership-1.0"
+OWNERSHIP_VERSION = "ownership-1.1"  # 1.1 (P6.4 review): a blocked conversation is reclaimed only by an owner
 # command -> (states it may start from, resulting state, owner type); None = unchanged
 TRANSITIONS: dict[str, tuple[tuple[str, ...], str | None, str | None]] = {
     "takeover": (("new", "agent_owned", "human_owned", "paused", "blocked"), "human_owned", "human"),
@@ -138,6 +141,9 @@ def command(
     if owner.state not in allowed:
         db.rollback()
         raise Conflict(f"cannot {name} a conversation that is {owner.state}")
+    if owner.state == "blocked" and name in CHANGES_AUTHORITY and actor.role != Role.OWNER:
+        db.rollback()  # otherwise takeover + release_to_agent would undo an owner-only block
+        raise Forbidden()
     before_state, before_owner = owner.state, _owner_label(owner)
     canceled = 0
     task = _active_task(db, thread_id)
@@ -192,7 +198,18 @@ def command(
     management._audit(db, actor, clock, f"conversation.{name}", thread_id,
                       {"from": before_state, "to": owner.state, "generation": owner.owner_generation,
                        "reason": reason, "canceled_attempts": canceled}, target_type="inbox_thread")  # fmt: skip
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:  # the same idempotency key committed concurrently (on this or another thread)
+        db.rollback()
+        prior = db.scalar(
+            select(ConversationOwnerEvent).where(
+                ConversationOwnerEvent.organization_id == org, ConversationOwnerEvent.idempotency_key == idempotency_key
+            )
+        )
+        if prior is None or prior.request_digest != request or prior.thread_id != thread_id:
+            raise Conflict("idempotency_key was already used for a different command") from None
+        return view(db, org, thread_id), False
     return view(db, org, thread_id), True
 
 

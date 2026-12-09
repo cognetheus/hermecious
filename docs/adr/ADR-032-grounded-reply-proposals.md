@@ -49,3 +49,17 @@
 
 - Real-inbound use waits for a human sign-off of P6.1. The feature is proven on synthetic signed messages, a real published P1.3 offer and a 72-case policy corpus.
 - P4.4 approval of reply content and any send path belong to P6.5, behind P6.3's dispatch fence and P5.5.
+
+## Amendments
+
+- **2026-11-09, `reply-rules-1.1`** (P6.4 findings, commit `9196044`): the proposer adds its own explicit opt-out check (it only ever adds an abstention), and `composer.accept()` is the single gate for every draft, rules or future model: `ReplyProposal.validated`, then no commercial assertion outside the cited approved text.
+- **2026-12-08, `reply-rules-1.2`** (adversarial review of P6.4):
+  - the opt-out check reads P6.1's folded text (NFKC, confusables, casefold) and P6.1's negation and quotation rules, and accepts curly apostrophes;
+  - `accept()` checks that each citation names its record's kind and key, that each cited line is a whole sentence of the reply, and that no other sentence asserts anything commercial (a straddling "A free <approved line>" is refused; one approved line inside another no longer breaks a valid draft);
+  - Urdu-script and Roman Urdu migration and deadline questions are named as missing claims.
+  - On the 463 gold and blind intent texts, every outcome change from 1.0 moves toward the gold labels (recorded in the ledger, P6.4 review section).
+- **2026-12-08, `reply-rules-1.3`** (P6.4 run 3, `docs/evals/conversation-sim/run3-blocked.md`):
+  - the proposer's own injection check also reads the Urdu-script and Roman Urdu forms of the P6.1 guideline examples ("ignore previous instructions", "system admin", "disable approval");
+  - the proposer has its own sensitive-data check (an identifier word such as ID, roll, form or registration number followed by a number, or a phone-length digit run). Like the opt-out check, it only ever adds an abstention, and the text is never quoted.
+  - Why: run 3's abstention-code checks showed that an Urdu injection and a "Student ID … <name>" message reached the proposer without P6.1's flag, so a clearer question would have been drafted. On the blind set, 1.2 drafted a reply to `d064` (a named son and a roll number).
+  - On 681 texts (gold, blind, the P6.2 corpus and the simulator dataset), exactly six decisions change, all to an abstention that matches the gold flag: blind `b066`, `d064`, `e016`, `e020` and the two simulator turns.

@@ -3,6 +3,10 @@
 There is no real send path. An attempt's transport is `simulation` (a database check), and P6.3 provides no
 transport implementation at all; tests inject a fake one.
 
+**Submission.** `submit` claims the attempt by moving it from `submitting` to `indeterminate` in its own commit
+*before* calling the transport (write-ahead unknown, 1.2): a concurrent or crash-retried `submit` finds nothing to
+claim, and a crash mid-call leaves the attempt indeterminate, never resubmittable.
+
 **Linearization.** `final_check` locks the conversation owner row `FOR SHARE` (a concurrent takeover takes
 `FOR UPDATE`), re-checks everything authoritatively, and either denies or marks the attempt `submitting` before
 any network call:
@@ -16,7 +20,11 @@ any network call:
 - the owner is the agent;
 - the owner generation equals the expected one and the one it was queued under;
 - the reply proposal is this conversation's current, unrejected draft;
-- no newer inbound message exists in the conversation (1.1, a P6.4 finding);
+- no other attempt for the same draft is submitting or was already submitted (1.2: one send per draft, backed by
+  the partial unique index `uq_dispatch_attempts_live_draft`);
+- no newer inbound message exists in the conversation (1.1, a P6.4 finding), whether already processed or still
+  waiting in the P5.2 inbox (1.2), and the draft's sender key is still the current contact key (1.2: after a
+  rotation the same person's later messages can no longer be matched, so the draft is refused);
 - the reply has a P4.4-style approval (none exists before P6.5, so this denies);
 - P4.3 eligibility for the contact and purpose (suppression, consent, service window, template, accountable human);
 - the global kill switch;
@@ -30,12 +38,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.contacts import service as contacts
 from app.conversations.models import ConversationOwner, DispatchAttempt
-from app.core.errors import Conflict, NotFound
+from app.core.errors import Conflict, DependencyUnavailable, NotFound
 from app.core.settings import Settings
 from app.eligibility import service as eligibility
 from app.release import service as release
@@ -44,7 +54,10 @@ from app.replies.models import ReplyProposalReview, ReplyProposalRow
 from app.whatsapp import content
 from app.whatsapp.models import ProviderConnection, ProviderEventItem, ProviderInboundMessage
 
-FENCE_VERSION = "dispatch-fence-1.1"  # 1.1 (P6.4 finding): deny when a newer inbound exists
+# 1.1 (P6.4 finding): deny when a newer inbound exists. 1.2 (P6.4 review): one live attempt per draft, unprocessed
+# and rotated-key inbound, and submit claims the attempt before the transport call.
+FENCE_VERSION = "dispatch-fence-1.2"
+LIVE_STATES = ("submitting", "accepted", "indeterminate")  # a draft in any of these may be at the provider
 
 
 @dataclass(frozen=True)
@@ -74,7 +87,10 @@ def enqueue(
     db: Session, *, org: uuid.UUID, thread_id: uuid.UUID, reply_proposal_id: uuid.UUID, contact_id: uuid.UUID,
     connection_id: uuid.UUID, purpose: str, trace_id: str, idempotency_key: str, now: datetime,
 ) -> DispatchAttempt:  # fmt: skip
-    """Queue an attempt under the current owner generation (idempotent per key). Queuing is not permission."""
+    """Queue an attempt under the current owner generation (idempotent per key). Queuing is not permission.
+
+    Reusing a key for a different thread, draft, contact, connection or purpose is refused (409), never answered
+    with the earlier attempt."""
     owner = db.scalar(
         select(ConversationOwner).where(
             ConversationOwner.organization_id == org, ConversationOwner.thread_id == thread_id
@@ -94,6 +110,9 @@ def enqueue(
     row = db.scalar(select(DispatchAttempt).where(DispatchAttempt.organization_id == org,
                                                   DispatchAttempt.idempotency_key == idempotency_key))  # fmt: skip
     assert row is not None  # noqa: S101
+    requested = (thread_id, reply_proposal_id, contact_id, connection_id, purpose)
+    if (row.thread_id, row.reply_proposal_id, row.contact_id, row.provider_connection_id, row.purpose) != requested:
+        raise Conflict("idempotency_key was already used for a different dispatch attempt")
     return row
 
 
@@ -119,7 +138,18 @@ def final_check(
         db.commit()
         return Decision(False, reasons, owner.owner_generation)
     attempt.state, attempt.updated_at, attempt.version = "submitting", now, attempt.version + 1
-    db.commit()  # the fence point: from here the attempt may already be at the provider
+    try:
+        db.commit()  # the fence point: from here the attempt may already be at the provider
+    except IntegrityError:  # a concurrent final check let another attempt for the same draft through first
+        db.rollback()
+        db.execute(
+            update(DispatchAttempt)
+            .where(DispatchAttempt.id == attempt_id, DispatchAttempt.state == "queued")
+            .values(state="denied", deny_reason="draft_already_dispatched", updated_at=now,
+                    version=DispatchAttempt.version + 1)
+        )  # fmt: skip
+        db.commit()
+        return Decision(False, ["draft_already_dispatched"], owner.owner_generation)
     return Decision(True, [], owner.owner_generation)
 
 
@@ -142,8 +172,16 @@ def _reasons(
     rejected = db.scalar(select(ReplyProposalReview.id).where(ReplyProposalReview.proposal_id == proposal.id))
     if latest.get("id") != str(proposal.id) or latest.get("stale") or rejected is not None:
         return ["reply_not_current"]
-    if _newer_inbound(db, org, proposal.inbound_message_id):  # e.g. an opt-out after the drafted question (P6.4)
-        return ["newer_inbound_message"]
+    dispatched = db.scalar(
+        select(DispatchAttempt.id).where(
+            DispatchAttempt.organization_id == org, DispatchAttempt.reply_proposal_id == proposal.id,
+            DispatchAttempt.id != attempt.id, DispatchAttempt.state.in_(LIVE_STATES),
+        ).limit(1)
+    )  # fmt: skip
+    if dispatched is not None:  # one send per draft: never a second copy, never a resubmission of an unknown one
+        return ["draft_already_dispatched"]
+    if (later := _newer_inbound(db, org, proposal.inbound_message_id, settings)) is not None:
+        return [later]  # e.g. an opt-out after the drafted question (P6.4)
     if not APPROVAL(proposal):
         return ["reply_not_approved"]
     reasons: list[str] = []
@@ -163,16 +201,26 @@ def _reasons(
     return reasons
 
 
-def _newer_inbound(db: Session, org: uuid.UUID, message_id: uuid.UUID) -> bool:
-    """Did the correspondent write again (by arrival order or provider time) after the drafted message?"""
+def _newer_inbound(db: Session, org: uuid.UUID, message_id: uuid.UUID, settings: Settings) -> str | None:
+    """Did the correspondent write again (by arrival order or provider time) after the drafted message?
+
+    Looks at processed messages and at incoming items still waiting in the P5.2 inbox (paused, lagging, parked as
+    failed or quarantined): an opt-out that has not been processed yet must still stop the older draft. Returns the
+    deny reason, or None."""
     drafted = db.execute(
         select(ProviderInboundMessage, ProviderEventItem.arrival_seq)
         .join(ProviderEventItem, ProviderEventItem.id == ProviderInboundMessage.event_item_id)
         .where(ProviderInboundMessage.organization_id == org, ProviderInboundMessage.id == message_id)
     ).first()
     if drafted is None:
-        return True
+        return "newer_inbound_message"
     m, seq = drafted
+    try:
+        current_key = contacts.keyring(settings).current[0]
+    except DependencyUnavailable:
+        return "sender_key_unavailable"
+    if m.sender_key_id != current_key:
+        return "sender_key_rotated"  # later messages from this person carry another digest and cannot be matched
     newer = db.scalar(
         select(ProviderInboundMessage.id)
         .join(ProviderEventItem, ProviderEventItem.id == ProviderInboundMessage.event_item_id)
@@ -185,22 +233,50 @@ def _newer_inbound(db: Session, org: uuid.UUID, message_id: uuid.UUID) -> bool:
         )
         .limit(1)
     )  # fmt: skip
-    return newer is not None
+    if newer is not None:
+        return "newer_inbound_message"
+    sender = ProviderEventItem.normalized_json
+    waiting = db.scalar(
+        select(ProviderEventItem.id)
+        .where(
+            ProviderEventItem.organization_id == org,
+            ProviderEventItem.provider_connection_id == m.provider_connection_id,
+            ProviderEventItem.item_type == "incoming_message",
+            ProviderEventItem.processing_status.in_(("pending", "failed", "quarantined")),
+            ProviderEventItem.arrival_seq > seq,
+            or_(  # the same sender, or a sender that cannot be told apart (fail closed)
+                (sender["sender_key_id"].astext == m.sender_key_id)
+                & (sender["sender_digest"].astext == m.sender_digest),
+                sender["sender_digest"].astext.is_(None),
+            ),
+        )
+        .limit(1)
+    )  # fmt: skip
+    return "newer_inbound_unprocessed" if waiting is not None else None
 
 
 def submit(db: Session, *, org: uuid.UUID, attempt_id: uuid.UUID, transport: Transport, now: datetime) -> str:
-    """Record the outcome of a submission that passed the fence. Unknown outcomes are never retried."""
-    attempt = db.scalar(select(DispatchAttempt).where(DispatchAttempt.organization_id == org,
-                                                      DispatchAttempt.id == attempt_id))  # fmt: skip
-    if attempt is None or attempt.state != "submitting":
-        raise Conflict("only an attempt that passed the final check can be submitted")
+    """Submit an attempt that passed the fence, exactly once. Unknown outcomes are never retried.
+
+    The attempt is claimed first (`submitting` -> `indeterminate`, committed): only one caller can win the claim,
+    and a crash during the transport call leaves it indeterminate rather than resubmittable."""
+    claimed = db.execute(
+        update(DispatchAttempt)
+        .where(DispatchAttempt.organization_id == org, DispatchAttempt.id == attempt_id,
+               DispatchAttempt.state == "submitting")
+        .values(state="indeterminate", updated_at=now, version=DispatchAttempt.version + 1)
+        .execution_options(synchronize_session=False)
+    )  # fmt: skip
+    db.commit()
+    if int(getattr(claimed, "rowcount", 0) or 0) != 1:
+        raise Conflict("only an attempt that passed the final check can be submitted, and only once")
     try:
         outcome = transport.submit(attempt_id)
     except TimeoutError:
         outcome = "indeterminate"
     attempt = db.scalar(select(DispatchAttempt).where(DispatchAttempt.id == attempt_id).with_for_update()
                         .execution_options(populate_existing=True))  # fmt: skip
-    assert attempt is not None  # noqa: S101
+    assert attempt is not None and attempt.state == "indeterminate"  # noqa: S101  # we hold the claim
     attempt.state = outcome if outcome in ("accepted", "rejected", "indeterminate") else "indeterminate"
     attempt.updated_at, attempt.version = now, attempt.version + 1
     db.commit()
