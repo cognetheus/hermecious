@@ -495,6 +495,20 @@ def test_auto_02_runtime_real_inbound_blocked(world: World, app: FastAPI) -> Non
     assert world.status(settings=fence_live(app)).codes == []  # the same receipt is valid in fixtures mode
 
 
+def test_auto_02_a_draft_whose_message_cannot_be_read_is_never_approved(world: World, app: FastAPI) -> None:
+    """Fail closed: if the drafted message cannot be read (the FK makes this unreachable today), nothing approves."""
+    approved_world(world)
+    with db(app) as session:
+        proposal = session.get(ReplyProposalRow, uuid.UUID(world.proposal))
+        assert proposal is not None
+        session.expunge(proposal)  # a detached copy, never flushed
+        proposal.inbound_message_id = uuid.uuid4()
+        owner = session.scalar(select(ConversationOwner).where(ConversationOwner.thread_id == uuid.UUID(world.thread)))
+        found = autoreply.status(session, world.org.id, proposal, owner=owner, attempt=None,
+                                 settings=fence_live(app), now=app.state.clock.now())  # fmt: skip
+    assert found.state == "not_approved" and "inbound_missing" in found.codes
+
+
 def test_auto_02_a_real_account_is_never_low_risk(
     app: FastAPI, client: TestClient, org: Org, operator: str, jobs: Jobs
 ) -> None:

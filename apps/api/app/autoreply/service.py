@@ -242,6 +242,8 @@ def status(
         ):  # fmt: skip
             codes.append("policy_version_changed")
     inbound = _inbound(db, org, proposal.inbound_message_id)
+    if inbound is None:  # fail closed: without the drafted message nothing can be bound or judged low-risk
+        codes.append("inbound_missing")
     if flags_ok and control is not None and control.decision == "enabled" and inbound is not None:
         codes += policy.low_risk(facts(db, org, proposal, control, settings, now, inbound))
     if _sibling_attempted(db, org, proposal):  # one attempt per inbound message: also denies at final_check
