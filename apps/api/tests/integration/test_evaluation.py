@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app.accounts import management
 from app.accounts import service as account_service
-from app.accounts.models import AccountFact, SourceRecord, Vertical
+from app.accounts.models import AccountFact, ActionAudit, SourceRecord, Vertical
 from app.auth.models import Role
 from app.auth.service import Actor
 from app.campaigns.models import Campaign
@@ -26,6 +26,7 @@ from app.evaluation import service as eval_service
 from app.evaluation.models import EvidenceEvalItem, EvidenceEvalRemediation, EvidenceEvalRun
 from app.jobs.models import OutboxEvent
 from app.qualification import service as qualification
+from app.qualification.models import Assessment
 from tests.integration.auth_helpers import add_organization, add_user, db, logged_in, mutation_headers
 
 pytestmark = pytest.mark.usefixtures("app")
@@ -507,6 +508,68 @@ def test_eval_02_assessment_dimensions_are_frozen_with_their_citations(
     )
     assert overridden["fact_ids"] == [str(cited)] and overridden["eligibility_at_freeze"] == "usable"
     assert judge(client, operator, later["id"], overridden, "supported").status_code == 200
+
+
+def test_eval_09_override_reason_with_contacts_is_frozen_and_exported_redacted(
+    app: FastAPI, client: TestClient, team: Team, operator: str
+) -> None:
+    """A frozen dimension claim quotes the override reason; the item row is immutable, so it must be clean."""
+    team.schools(2)
+    pii = "Principal confirmed on 0300-1234567, head@school.example"
+    redacted = "Principal confirmed on [REDACTED_PHONE], [REDACTED_EMAIL]"
+    channel = [("public_contact_channel", {"channel": "website_form"})]
+    written = team.account("Quality Redacted Override", "Area 82", channel)
+    legacy = team.account("Quality Legacy Override", "Area 83", channel)
+    with db(app) as session:
+        first, _ = qualification.assess(session, actor=team.actor, clock=app.state.clock, account_id=written,
+                                        offer_id=None)  # fmt: skip
+        cited = session.scalar(select(AccountFact.id).where(AccountFact.account_id == written))
+        assert cited is not None
+        row = qualification.override(session, actor=team.actor, clock=app.state.clock, account_id=written,
+                                     assessment_id=first.id, expected_revision=first.revision, reason=pii,
+                                     decision=None, dimensions={"need_evidence": "strong"},
+                                     evidence_fact_ids=[cited])  # fmt: skip
+        assert row.override_reason == redacted  # scrubbed at write time
+        audit = session.scalar(
+            select(ActionAudit.details_json).where(
+                ActionAudit.action_type == "account.assessment_overridden", ActionAudit.target_id == written
+            )
+        )
+        assert audit is not None and audit["reason"] == redacted
+        # A row stored before override() scrubbed its reason stays as written (assessments are append-only).
+        base, _ = qualification.assess(session, actor=team.actor, clock=app.state.clock, account_id=legacy,
+                                       offer_id=None)  # fmt: skip
+        legacy_cited = session.scalar(select(AccountFact.id).where(AccountFact.account_id == legacy))
+        session.add(
+            Assessment(
+                organization_id=base.organization_id, account_id=legacy, revision=base.revision + 1,
+                origin="override", rubric_version=base.rubric_version, input_digest=base.input_digest,
+                signal_snapshot_id=base.signal_snapshot_id, offer_id=None, offer_revision_id=None,
+                capability_version=None, customer_fit=base.customer_fit, need_evidence="strong",
+                accessibility=base.accessibility, delivery_fit=base.delivery_fit, decision=base.decision,
+                channel_eligibility="not_evaluated", explanation_json=base.explanation_json,
+                questions_json=base.questions_json, supersedes_id=base.id, override_reason=pii,
+                override_evidence_ids=[str(legacy_cited)], changed_fields=["need_evidence"],
+                created_by=team.actor.user_id, created_at=base.created_at,
+            )
+        )  # fmt: skip
+        session.commit()
+    run = create(client, operator, seed="dims-pii").json()
+    frozen = {
+        i["account_id"]: i
+        for i in detail(client, run["id"])["item_list"]
+        if i["account_id"] in (str(written), str(legacy)) and i["ref"].endswith(":need_evidence")
+    }
+    assert set(frozen) == {str(written), str(legacy)}
+    for item in frozen.values():
+        assert item["display_text"] == f"need_evidence: strong. Reviewer override: {redacted}"
+    with db(app) as session:
+        stored = list(session.scalars(select(EvidenceEvalItem.display_text).where(
+            EvidenceEvalItem.run_id == uuid.UUID(run["id"]), EvidenceEvalItem.item_kind == "dimension")))  # fmt: skip
+    assert stored and all("0300-1234567" not in t and "head@school.example" not in t for t in stored)
+    report = str(client.get(f"/api/v1/evidence-evals/{run['id']}/report").json())
+    assert f"Reviewer override: {redacted}" in report
+    assert "0300-1234567" not in report and "head@school.example" not in report  # ids can contain "0300"
 
 
 # --- EVAL-08 -------------------------------------------------------------------------------------------------------

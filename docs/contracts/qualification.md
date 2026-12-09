@@ -8,7 +8,7 @@ Decision record: [ADR-018](../adr/ADR-018-four-axis-qualification.md). Code: `ap
 |---|---|---|
 | `POST /api/v1/accounts/{id}/assess` | owner, operator (CSRF) | `{offer_id?}`. Refreshes the P3.2 brief. 201 creates a new revision; 200 returns the latest when inputs are unchanged. An offer from another organization gives 404 |
 | `GET /api/v1/accounts/{id}/assessments` | any | `{latest, needs_reassessment, history[≤20], signal_snapshots}` |
-| `POST /api/v1/accounts/{id}/assessments/{assessment_id}/override` | owner, operator (CSRF) | `{expected_revision, reason (3–1000), decision?, dimensions?, evidence_fact_ids?[≤10]}` gives 201. Responses: 409 for a stale revision, a non-latest assessment, a conflict with a hard disqualifier, or `delivery_fit: strong` unless the assessed offer is still published for the account's vertical, at the assessed revision, with a sales-approved capability; 400 for no change or foreign evidence; 422 for unknown fields or values |
+| `POST /api/v1/accounts/{id}/assessments/{assessment_id}/override` | owner, operator (CSRF) | `{expected_revision, reason (3–1000), decision?, dimensions?, evidence_fact_ids?[≤10]}` gives 201. Responses: 409 for a stale revision, a non-latest assessment, a conflict with a hard disqualifier, or `delivery_fit: strong` unless the assessed offer is still published for the account's vertical, at the assessed revision, with a sales-approved capability; 400 for no change or foreign evidence; 422 for unknown fields or values. Phone numbers and emails in `reason` are replaced with `[REDACTED_PHONE]` / `[REDACTED_EMAIL]` before storage and audit |
 
 ## Assessment view
 

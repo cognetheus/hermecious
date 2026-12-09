@@ -196,7 +196,8 @@ def displayed_claims(db: Session, org: uuid.UUID, account_id: uuid.UUID, now: da
             if assessment.origin == "override" and dim in assessment.changed_fields:
                 # A reviewer set this value: it asserts the reviewer's reason and cited evidence, not the machine's.
                 ids = list(assessment.override_evidence_ids)
-                reason = f"Reviewer override: {assessment.override_reason}"
+                # Scrubbed again at freeze: a row written before override() scrubbed its reason can still hold contacts.
+                reason = f"Reviewer override: {scrub_text(assessment.override_reason or '', limit=2000)}"
             if dim == "delivery_fit" and not ids:
                 continue  # judged against the published offer, not school evidence: nothing to audit here
             items.append(

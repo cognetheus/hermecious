@@ -28,6 +28,7 @@ from app.auth.dependencies import Capability
 from app.auth.service import Actor
 from app.core.clock import Clock
 from app.core.errors import Conflict, InvalidRequest, NotFound
+from app.core.logging import scrub_text
 from app.offers import service as offer_service
 from app.offers.models import Offer, OfferRevision, OfferStatus, RevisionState
 from app.qualification import rubric
@@ -166,6 +167,8 @@ def override(
     reason = " ".join(reason.split())
     if not 3 <= len(reason) <= 1000:
         raise InvalidRequest("reason must be 3-1000 characters")
+    # Free text: never keep a number or email in review history or anything frozen from it (as approvals, contacts).
+    reason = scrub_text(reason, limit=2000)[:1000]  # a placeholder can be longer than what it replaced
     changes: dict[str, str] = {k: v for k, v in dimensions.items() if getattr(latest, k) != v}
     if decision is not None and decision != latest.decision:
         changes["decision"] = decision

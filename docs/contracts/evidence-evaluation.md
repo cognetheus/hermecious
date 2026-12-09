@@ -8,7 +8,7 @@ Decision record: [ADR-019](../adr/ADR-019-evidence-quality-evaluation.md). Code:
 |---|---|---|
 | `POST /api/v1/evidence-evals` | owner, operator (CSRF) | `{kind: baseline\|post_remediation, seed, idempotency_key, baseline_run_id?, allow_synthetic?}`. 201, or 200 on replay. A reused key with a different request gives 409. `allow_synthetic` is refused in production |
 | `GET /api/v1/evidence-evals[/{id}]` | any | The run (and its items), with `state`: PASSED, FAILED, BLOCKED, INCOMPLETE or READY_TO_FINALIZE. The single-run read also returns `sampled_accounts` |
-| `GET /api/v1/evidence-evals/{id}/report` | any | Redacted export: counts, fingerprint, `sampled_accounts`, items and verdict history. Reviewer ids only; no excerpts or contact details |
+| `GET /api/v1/evidence-evals/{id}/report` | any | Redacted export: counts, fingerprint, `sampled_accounts`, items and verdict history. Reviewer ids only; no excerpts or contact details. A frozen dimension claim that quotes a reviewer override reason has its phone numbers and emails redacted |
 | `POST /api/v1/evidence-evals/{id}/items/{item_id}/verdict` | owner, operator (CSRF) | `{verdict, reason, expected_version}`. 409 when stale, finalized, or `supported` on evidence that is not usable or is contradicted. Phone numbers and emails in `reason` are replaced with `[REDACTED_PHONE]` / `[REDACTED_EMAIL]` before storage |
 | `POST /api/v1/evidence-evals/{id}/items/{item_id}/remediate` | owner, operator (CSRF) | `{reason}`. Failed fact items only. Demotes the fact through a P1.4 correction and records the link. The reason is redacted like verdict reasons. Replay-safe |
 | `POST /api/v1/evidence-evals/{id}/finalize` | owner, operator (CSRF) | `{expected_version}`. 409 while items are unreviewed. Replay-safe |
