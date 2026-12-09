@@ -142,3 +142,43 @@ def test_idle_cannot_exceed_absolute() -> None:
 def test_development_allows_loopback_http_with_dev_cookie() -> None:
     settings = make_settings(environment="development", allowed_origins_raw="http://localhost:3000")
     assert settings.session_cookie_name == "hermecious_dev_session"
+
+
+@pytest.mark.parametrize(
+    "origins",
+    [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.2:8080",
+        "http://[::1]:3000",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ],
+    ids=["localhost", "ipv4-loopback", "ipv4-loopback-range", "ipv6-loopback", "both"],
+)
+@pytest.mark.parametrize("environment", ["development", "test"])
+def test_insecure_dev_cookie_is_allowed_for_loopback_origins(environment: str, origins: str) -> None:
+    settings = make_settings(environment=environment, allowed_origins_raw=origins)
+    assert settings.session_cookie_secure is False
+    assert settings.session_cookie_name == "hermecious_dev_session"
+
+
+@pytest.mark.parametrize(
+    "origins",
+    [
+        "http://ops.example.com",
+        "http://203.0.113.7:3000",
+        "https://ops.example.com",
+        "http://localhost.example.com",
+        "http://localhost:3000,http://ops.example.com",
+        "http://[2001:db8::1]:3000",
+        "http://0.0.0.0:3000",
+    ],
+    ids=["dns-http", "lan-ip", "dns-https", "localhost-lookalike", "mixed", "ipv6-global", "unspecified"],
+)
+@pytest.mark.parametrize("environment", ["development", "test"])
+def test_insecure_dev_cookie_is_refused_for_non_loopback_origins(environment: str, origins: str) -> None:
+    """ADR-010 §2: outside loopback the session cookie must be Secure, whatever the environment."""
+    with pytest.raises(ValidationError, match="HERMECIOUS_SESSION_COOKIE_SECURE"):
+        make_settings(environment=environment, allowed_origins_raw=origins)
+    secure = make_settings(environment=environment, allowed_origins_raw=origins, session_cookie_secure=True)
+    assert secure.session_cookie_name == "__Host-hermecious_session"

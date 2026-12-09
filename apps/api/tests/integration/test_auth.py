@@ -181,6 +181,32 @@ def test_ip_budget_limits_enumeration_across_emails(app: FastAPI, client: TestCl
     assert statuses[30] == 429
 
 
+def test_ip_budget_is_keyed_on_the_direct_peer_and_ignores_forwarded_headers(app: FastAPI, client: TestClient) -> None:
+    """ADR-010 §4 as built: the budget belongs to the TCP peer. Behind the Next proxy every browser shares one peer
+    (the web container), so the budget is global until a trusted edge proxy exists (P11). Client-supplied
+    forwarding headers must not split it: Next passes a client's X-Forwarded-For through unchanged."""
+    org = add_organization(app)
+    add_user(app, org, OWNER)
+    statuses = [
+        login(
+            client,
+            f"probe{i}@school-ops.example",
+            **{
+                "X-Forwarded-For": f"198.51.100.{i}",
+                "X-Real-IP": f"198.51.100.{i}",
+                "Forwarded": f"for=198.51.100.{i}",
+            },
+        ).status_code
+        for i in range(30)
+    ]
+    assert statuses == [401] * 30
+    # A different "client" with the right password, behind the same peer, is refused without a password check.
+    shared = login(client, OWNER, **{"X-Forwarded-For": "203.0.113.9"})
+    assert shared.status_code == 429
+    assert shared.json()["error"]["code"] == "RATE_LIMITED"
+    assert session_rows(app) == []
+
+
 def test_redis_outage_fails_login_closed_but_keeps_sessions(
     app: FastAPI, client: TestClient, app_settings: Settings, clock: FixedClock
 ) -> None:
@@ -235,6 +261,52 @@ def test_login_sets_hardened_opaque_cookie_and_me_is_safe(app: FastAPI, client: 
     assert row.verifier_hash == tokens.verifier_hash(token.verifier) != token.verifier
     logs = json.dumps(json_logs())
     assert token.verifier not in logs and value not in logs and PASSWORD not in logs
+
+
+def test_secure_mode_cookies_use_host_prefix_and_secure_on_every_set_cookie(
+    app: FastAPI, app_settings: Settings, clock: FixedClock
+) -> None:
+    """ADR-010 §2: the production cookie shape, asserted on the emitted headers (login, logout, stale clearing)."""
+    org = add_organization(app)
+    add_user(app, org, OWNER)
+    secure_app = create_app(app_settings.model_copy(update={"session_cookie_secure": True}), clock=clock)
+    try:
+        # https base URL: the client's cookie jar only returns a Secure cookie over HTTPS, as a browser would.
+        secure = TestClient(secure_app, base_url="https://testserver", raise_server_exceptions=False)
+
+        def attributes(header: str) -> set[str]:
+            return {part.strip().lower() for part in header.split(";")[1:]}
+
+        response = login(secure, OWNER)
+        assert response.status_code == 200
+        issued = response.headers["set-cookie"]
+        assert issued.startswith("__Host-hermecious_session=")
+        assert {"secure", "httponly", "path=/", "samesite=lax", "max-age=86400"} <= attributes(issued)
+        assert not any(a.startswith("domain") for a in attributes(issued))
+        assert "hermecious_dev_session" not in issued
+        assert secure.get("/api/v1/auth/me").status_code == 200
+
+        stale = TestClient(
+            secure_app,
+            base_url="https://testserver",
+            raise_server_exceptions=False,
+            cookies={"__Host-hermecious_session": "not-a-session"},
+        ).get("/api/v1/auth/me")
+        assert stale.status_code == 401
+        cleared = stale.headers["set-cookie"]
+        assert cleared.startswith("__Host-hermecious_session=;")
+        assert {"secure", "httponly", "path=/", "samesite=lax", "max-age=0"} <= attributes(cleared)
+        assert not any(a.startswith("domain") for a in attributes(cleared))
+
+        csrf = response.json()["csrf_token"]
+        logout = secure.post("/api/v1/auth/logout", headers=mutation_headers(csrf))
+        assert logout.status_code == 204
+        expired = logout.headers["set-cookie"]
+        assert expired.startswith("__Host-hermecious_session=;")
+        assert {"secure", "httponly", "path=/", "samesite=lax", "max-age=0"} <= attributes(expired)
+        assert not any(a.startswith("domain") for a in attributes(expired))
+    finally:
+        close_app(secure_app)
 
 
 def test_csrf_endpoint_requires_session_and_returns_bound_token(app: FastAPI, client: TestClient) -> None:

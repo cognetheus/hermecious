@@ -24,7 +24,7 @@ Open the web app (default `http://localhost:3000`) and sign in. The browser only
 | Setting | Development (loopback HTTP) | Production |
 |---|---|---|
 | `HERMECIOUS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` (must match the URL in your browser, including the port) | `https://<your host>` only; HTTP origins are rejected at startup |
-| `HERMECIOUS_SESSION_COOKIE_SECURE` | `false` → cookie `hermecious_dev_session` | `true` (required) → cookie `__Host-hermecious_session` with `Secure`, served only over HTTPS |
+| `HERMECIOUS_SESSION_COOKIE_SECURE` | `false` → cookie `hermecious_dev_session`; allowed only when every allowed origin is loopback (`localhost`, `127.0.0.0/8`, `[::1]`), in any environment | `true` (required) → cookie `__Host-hermecious_session` with `Secure`, served only over HTTPS |
 | `HERMECIOUS_SESSION_IDLE_MINUTES` / `_ABSOLUTE_MINUTES` | 480 / 1440 (defaults) | same unless reviewed; idle must be ≤ absolute |
 
 Origins must be exact (`scheme://host[:port]`). Wildcards, paths, credentials and trailing slashes are rejected in every environment. The API never enables CORS.
@@ -63,7 +63,8 @@ Unsafe-method routes are **owner-only** unless the route declares `@allow_roles(
 
 ## Login limits and failure modes
 
-- **5 failed logins per email in a 15-minute window, and 30 attempts per client IP:** further attempts get 429 `RATE_LIMITED` with `Retry-After`.
+- **5 failed logins per email in a 15-minute window, and 30 attempts (successful or not) per direct peer address:** further attempts get 429 `RATE_LIMITED` with `Retry-After`.
+- **The peer-address budget is shared by every browser.** Browsers reach the API through the Next rewrite, so the API sees the web container as the peer for every login. Forwarding headers (`X-Forwarded-For`, `Forwarded`) are ignored. Any 30 logins in a window, from anyone, block all new logins, the owner's included, until the window ends. Anyone who can reach the web origin can do this without credentials, so it is an anonymous lockout of new logins (existing sessions keep working) until a trusted edge proxy exists (P11). Do not expose the web port beyond loopback before then.
 - **Redis down:** logins fail closed with 503 `DEPENDENCY_UNAVAILABLE`. Existing sessions keep working. Rate-limit counters reset when Redis restarts.
 - **Postgres down:** authenticated requests return 503 `DEPENDENCY_UNAVAILABLE`.
 - Wrong password, unknown email, disabled user and suspended organization all give the same 401 `Invalid email or password`.
@@ -72,10 +73,12 @@ Unsafe-method routes are **owner-only** unless the route declares `@allow_roles(
 
 | Symptom | Cause / fix |
 |---|---|
-| Login returns 403 | The browser origin is not in `HERMECIOUS_ALLOWED_ORIGINS` (check host *and* port), or the request is not `application/json` |
+| Login returns 403 `FORBIDDEN` | The browser origin (or the `Referer`'s origin, if `Origin` is absent) is not in `HERMECIOUS_ALLOWED_ORIGINS` (check host *and* port), or neither header was sent. The origin is checked first |
+| Login returns 400 `VALIDATION_ERROR` | The origin was allowed but the request is not `Content-Type: application/json` (for example a form post or `text/plain`) |
 | Mutations return 403 | Missing or stale `X-CSRF-Token` (fetch a fresh one from `/api/v1/auth/csrf`), or a disallowed origin |
-| `refusing to start: ... HERMECIOUS_SESSION_COOKIE_SECURE` | Production requires `true` (and HTTPS) |
+| `refusing to start: ... HERMECIOUS_SESSION_COOKIE_SECURE` | Production requires `true` (and HTTPS). In any environment, `false` is accepted only when every allowed origin is loopback |
 | Locked out after failed attempts | Wait for `Retry-After` (at most 15 min) |
+| Every user gets 429 at once | The shared peer-address budget (30 per 15 min) is spent. The attempts may not be yours: anyone reaching the web origin draws from the same budget. Wait for `Retry-After`, and check who can reach the web port |
 
 Events to grep for (no personal data is logged): `auth.login_succeeded`, `auth.login_denied`, `auth.logout`, `auth.session_rejected`, `auth.session_revoked`, `auth.csrf_rejected`, `auth.forbidden`.
 
