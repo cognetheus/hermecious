@@ -93,6 +93,34 @@ def test_qualify_04_exclude_only_on_supported_hard_disqualifier() -> None:
     assert weak_only["decision"] == "investigate"  # weak/unknown never excludes
 
 
+@pytest.mark.parametrize("defect", [{"rights_refusal": "provider_disabled"}, {"held": True}])
+def test_qualify_04_withdrawn_rights_or_a_held_link_never_lift_an_exclusion(defect: dict[str, Any]) -> None:
+    hard = replace(fact("hard_disqualifier", {"reason": "school_closed"}), **defect)
+    assert signals.eligibility(hard, NOW) in ("revoked", "held")  # it no longer certifies an observation ...
+    result = run([*strong_facts(), hard])
+    assert (result["decision"], result["decision_fact_ids"]) == ("exclude", [hard.fact_id])  # ... but still binds
+    assert "keeps this account excluded" in result["decision_reason"]
+    assert rubric.binding_hard_disqualifiers([hard], NOW) == [hard]
+    assert "an unverified possible disqualifier needs checking" not in result["blocking"]
+
+
+@pytest.mark.parametrize("defect", [{"rights_refusal": "rights_version_mismatch"}, {"held": True}])
+def test_qualify_05_withdrawn_rights_or_a_held_link_never_lift_a_deferral(defect: dict[str, Any]) -> None:
+    future = (NOW + timedelta(days=60)).date().isoformat()
+    deferral = replace(fact("review_deferral", {"reason": "budget_cycle", "until": future}), **defect)
+    assert run([*strong_facts(), deferral])["decision"] == "nurture"
+
+
+def test_qualify_04_only_otherwise_usable_hard_disqualifiers_bind() -> None:
+    revoked_listing = replace(fact("hard_disqualifier", {"reason": "school_closed"}, storage="metadata_only"),
+                              rights_refusal="provider_disabled")  # fmt: skip
+    expired = replace(fact("hard_disqualifier", {"reason": "school_closed"}, expires=NOW - timedelta(days=1)),
+                      held=True)  # fmt: skip
+    for entry in (revoked_listing, expired):  # unauditable or stale even before rights or the link changed
+        assert rubric.binding_hard_disqualifiers([entry], NOW) == []
+        assert run([*strong_facts(), entry])["decision"] == "investigate"
+
+
 def test_qualify_04_central_mandate_lowers_fit_and_access_without_excluding() -> None:
     central = [fact("decision_authority", {"holder": "head_office"}), fact("ownership_type", {"type": "chain_campus"})]
     result = run([*strong_facts(), *central])

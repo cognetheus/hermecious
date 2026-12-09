@@ -7,8 +7,10 @@ and is never treated as `weak`. There is no percentage and no weighted
 composite.
 
 The recommendation follows a fixed precedence:
-1. `exclude`, only on a current, auditable `hard_disqualifier` fact;
-2. `nurture`, only on a current, auditable `review_deferral` that is still in force;
+1. `exclude`, only on a current, auditable `hard_disqualifier` fact. Withdrawn source rights (`revoked`) or a
+   campus link under P2.3 review (`held`) never lift an exclusion: negative evidence fails closed;
+2. `nurture`, only on a current, auditable `review_deferral` that is still in force (likewise not lifted by
+   `revoked` or `held`);
 3. `contact_now`, only when fit, need and access are each at least moderate, delivery is
    strong with a currently published offer, no signal is conflicting or stale, and no
    unverified possible disqualifier or in-force deferral is on record;
@@ -24,7 +26,7 @@ evaluated here, and nothing is sent, enrolled or scheduled.
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Any, Literal
 
@@ -72,6 +74,23 @@ class Dimension:
 
 def _usable(facts: list[EvidenceFact], claim_type: str, now: datetime) -> list[EvidenceFact]:
     return [f for f in facts if f.claim_type == claim_type and eligibility(f, now) == "usable"]
+
+
+def _binding(facts: list[EvidenceFact], claim_type: str, now: datetime) -> list[EvidenceFact]:
+    """Negative evidence (a disqualifier or deferral) that still holds the account back.
+
+    A fact that would be usable but for withdrawn source rights (`revoked`) or a campus link under P2.3
+    review (`held`) stays binding: those states stop evidence from certifying an affirmative observation,
+    and must never lift an exclusion or deferral. Stale, unauditable, unverified, disputed or rejected
+    entries bind no more than before.
+    """
+    of_type = [f for f in facts if f.claim_type == claim_type]
+    return [f for f in of_type if eligibility(replace(f, rights_refusal=None, held=False), now) == "usable"]
+
+
+def binding_hard_disqualifiers(facts: list[EvidenceFact], now: datetime) -> list[EvidenceFact]:
+    """Hard disqualifiers that force `exclude` and refuse any other override (see `_binding`)."""
+    return _binding(facts, "hard_disqualifier", now)
 
 
 def _ids(facts: list[EvidenceFact]) -> list[str]:
@@ -181,19 +200,26 @@ def assess(
         "accessibility": _access(facts, now),
         "delivery_fit": _delivery(offer, signals),
     }
-    hard = _usable(facts, "hard_disqualifier", now)
-    unverified_hard = [f for f in facts if f.claim_type == "hard_disqualifier" and eligibility(f, now) != "usable"
+    hard = binding_hard_disqualifiers(facts, now)
+    binding = {f.fact_id for f in hard}
+    unverified_hard = [f for f in facts if f.claim_type == "hard_disqualifier" and f.fact_id not in binding
                        and eligibility(f, now) != "rejected"]  # fmt: skip
-    deferrals = [f for f in _usable(facts, "review_deferral", now) if _deferred(f, now)]
+    deferrals = [f for f in _binding(facts, "review_deferral", now) if _deferred(f, now)]
+    binding_deferrals = {f.fact_id for f in deferrals}
     # A reported, disputed, stale or listing-only deferral is not proof, but it is never ignored (QUALIFY-05).
     unverified_deferrals = [f for f in facts if f.claim_type == "review_deferral" and _deferred(f, now)
+                            and f.fact_id not in binding_deferrals
                             and eligibility(f, now) not in ("usable", "rejected")]  # fmt: skip
     blocking: list[str] = []
     if hard:
-        decision, reason = (
-            "exclude",
-            f"A cited, current hard disqualifier is recorded ({hard[0].value['reason'].replace('_', ' ')}).",
-        )
+        current = [f for f in hard if eligibility(f, now) == "usable"]
+        if current:
+            reason = f"A cited, current hard disqualifier is recorded ({current[0].value['reason'].replace('_', ' ')})."
+        else:
+            reason = (f"A recorded hard disqualifier ({hard[0].value['reason'].replace('_', ' ')}) keeps this account "
+                      "excluded although its source's rights were withdrawn or its campus link is under review; "
+                      "re-check it before contacting.")  # fmt: skip
+        decision = "exclude"
         cited = _ids(hard)
     elif deferrals:
         latest = max(deferrals, key=lambda f: str(f.value["until"]))

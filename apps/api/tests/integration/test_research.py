@@ -17,7 +17,8 @@ from app.accounts.models import AccountFact, ActionAudit, SourceRecord
 from app.auth.models import Role, User
 from app.auth.service import Actor
 from app.core.clock import FixedClock
-from app.discovery.contracts import SourceQuery
+from app.discovery import registry
+from app.discovery.contracts import Operation, SourceQuery
 from app.discovery.fixture import FixtureLahoreSchoolsAdapter
 from app.discovery.runner import run_discovery
 from app.jobs import runner
@@ -285,6 +286,69 @@ def test_research_05_revoked_or_expired_rights_store_and_publish_nothing(
             ResearchClaim.storage_class != "full_allowed", ResearchClaim.excerpt.is_not(None))) == 0  # fmt: skip
 
 
+FIXTURE_DESCRIPTOR = registry.DESCRIPTORS[registry.FIXTURE_PROVIDER]
+NARROWED: dict[str, Any] = {
+    "max_storage_class": "derived_only",
+    "permitted_operations": frozenset(Operation) - {Operation.STORE_FULL},
+}
+
+
+def descriptor(monkeypatch: pytest.MonkeyPatch, **changes: Any) -> None:
+    """The fixture provider's descriptor as reviewed now; no changes restores the original review."""
+    monkeypatch.setitem(registry.DESCRIPTORS, registry.FIXTURE_PROVIDER, FIXTURE_DESCRIPTOR.model_copy(update=changes))
+
+
+def test_research_05_withdrawn_or_narrowed_descriptor_stores_and_publishes_nothing(
+    app: FastAPI, client: TestClient, org: Org, operator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = org.account("Crescent Valley Grammar School (Synthetic)", "Johar Town", JOHAR)
+    johar = org.source(JOHAR)
+
+    def run_detail(run_id: str) -> dict[str, Any]:
+        detail: dict[str, Any] = client.get(f"/api/v1/research-runs/{run_id}").json()
+        return detail
+
+    # scheduling -> execution: the provider is disabled, or its storage narrowed, before the worker runs
+    withdrawn: list[tuple[dict[str, Any], str]] = [
+        ({"enabled": False}, "provider_disabled"),
+        (NARROWED, "storage_class_not_licensed"),
+    ]
+    for changes, reason in withdrawn:
+        descriptor(monkeypatch)
+        run_id = start(client, operator, account, johar).json()["id"]
+        descriptor(monkeypatch, **changes)
+        skipped = finished(app, client, run_id)
+        assert (skipped["observations"][0]["status"], skipped["observations"][0]["reason_code"]) == ("skipped", reason)
+        assert skipped["claims"] == [] and count(app, ResearchClaim, run_id=uuid.UUID(run_id)) == 0
+        refused = start(client, operator, account, johar)  # and scheduling refuses it from now on
+        assert refused.status_code == 400 and reason in refused.json()["error"]["message"]
+
+    # execution -> review: the rights policy version changed after the claims were proposed
+    descriptor(monkeypatch)
+    fresh = finished(app, client, start(client, operator, account, johar).json()["id"])
+    claim = next(c for c in fresh["claims"] if c["claim_type"] == "campus_count")
+    assert claim["excerpt"] is not None and claim["excerpt_policy"] == "stored"
+    for changes, reason in (({"rights_policy_version": "fixture-synthetic-2026-12"}, "rights_version_mismatch"),
+                            (NARROWED, "storage_class_not_licensed")):  # fmt: skip
+        descriptor(monkeypatch, **changes)
+        refused = review(client, operator, claim)
+        assert refused.status_code == 409 and reason in refused.json()["error"]["message"]
+        withheld = next(c for c in run_detail(fresh["id"])["claims"] if c["id"] == claim["id"])
+        assert (withheld["excerpt"], withheld["excerpt_withheld_reason"]) == (None, reason)
+        assert withheld["source"]["current_rights"] == reason
+    assert count(app, AccountFact) == 0
+
+    # review -> render: accepted while permitted, then the provider is disabled; the excerpt is withheld again
+    descriptor(monkeypatch)
+    assert review(client, operator, claim).status_code == 200 and count(app, AccountFact) == 1
+    descriptor(monkeypatch, enabled=False)
+    rendered = next(c for c in run_detail(fresh["id"])["claims"] if c["id"] == claim["id"])
+    assert (rendered["excerpt"], rendered["excerpt_withheld_reason"]) == (None, "provider_disabled")
+    other = next(c for c in fresh["claims"] if c["id"] != claim["id"])
+    refused = review(client, operator, other)
+    assert refused.status_code == 409 and count(app, AccountFact) == 1
+
+
 # --- RESEARCH-06 ---------------------------------------------------------------------------------------------
 
 
@@ -392,6 +456,59 @@ def test_research_07_crash_mid_run_retries_without_duplicates(
     detail = client.get(f"/api/v1/research-runs/{run_id}").json()
     assert (detail["status"], detail["claims_proposed"]) == ("completed", 10)
     assert count(app, ResearchClaim, run_id=uuid.UUID(run_id)) == 10  # the first source's claims were not doubled
+
+
+def start_with_budget(client: TestClient, csrf: str, account_id: uuid.UUID, budget: dict[str, int],
+                      *sources: uuid.UUID) -> str:  # fmt: skip
+    body = {"source_record_ids": [str(s) for s in sources], "idempotency_key": key(), "budget": budget}
+    response = client.post(f"/api/v1/accounts/{account_id}/research-runs", json=body, headers=mutation_headers(csrf))
+    assert response.status_code == 202, response.text
+    run_id: str = response.json()["id"]
+    return run_id
+
+
+def test_research_07_crash_retry_keeps_the_run_claim_budget(
+    app: FastAPI, client: TestClient, org: Org, operator: str, fetcher: Any, clock: FixedClock
+) -> None:
+    account = org.account("Crescent Valley Grammar School (Synthetic)", "Johar Town", JOHAR, RAVI)
+    fetches = {"n": 0}
+
+    def crash_on_second_fetch(_source_key: str) -> None:  # sources run in id order; each yields more than 3 claims
+        fetches["n"] += 1
+        if fetches["n"] == 2:
+            raise RuntimeError("worker crashed after the first source committed")
+
+    fetcher({}, on_fetch=crash_on_second_fetch)
+    run_id = start_with_budget(client, operator, account, {"max_claims": 3}, org.source(JOHAR), org.source(RAVI))
+    assert [o.status for o in worker(app).run_once()] == ["retry_wait"]
+    assert count(app, ResearchClaim, run_id=uuid.UUID(run_id)) == 3  # the first attempt spent the whole budget
+    clock.advance(timedelta(minutes=5))
+    assert [o.status for o in worker(app).run_once()] == ["succeeded"]
+    detail = client.get(f"/api/v1/research-runs/{run_id}").json()
+    assert (detail["status"], detail["claims_proposed"]) == ("completed", 3)
+    assert count(app, ResearchClaim, run_id=uuid.UUID(run_id)) == 3  # the retry added nothing past the budget
+    assert detail["usage"]["abstained"].get("claim_limit_reached", 0) >= 1
+
+
+def test_research_06_spent_character_budget_stops_the_run_as_partial(
+    app: FastAPI, client: TestClient, org: Org, operator: str, fetcher: Any
+) -> None:
+    account = org.account("Crescent Valley Grammar School (Synthetic)", "Johar Town", JOHAR, RAVI)
+    long_page = ("Our library is open to visitors on weekdays. " * 50).encode()  # far more than 1 000 characters
+    page = documents.RawDocument("text/plain", None, long_page, app.state.clock.now())
+    # Both pages are long: sources run in id order, so whichever comes first spends the whole budget.
+    scripted = fetcher({f"fixture_lahore_schools:{JOHAR}": page, f"fixture_lahore_schools:{RAVI}": page})
+    run_id = start_with_budget(client, operator, account, {"max_chars": 1000}, org.source(JOHAR), org.source(RAVI))
+    detail = finished(app, client, run_id)
+    assert (detail["status"], detail["partial_reason"], detail["error_code"]) == ("partial", "char_budget", None)
+    assert (detail["sources_processed"], detail["sources_failed"]) == (1, 0)
+    [observation] = detail["observations"]
+    assert (observation["status"], observation["normalized_chars"], observation["truncated"]) == (
+        "processed",
+        1000,
+        True,
+    )
+    assert len(scripted.calls) == 1  # the second source is never fetched once the text budget is spent
 
 
 # --- RESEARCH-08 ---------------------------------------------------------------------------------------------

@@ -15,9 +15,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
-from app.accounts import management
+from app.accounts import management, policy
 from app.accounts import service as account_service
-from app.accounts.models import AccountFact, ActionAudit, SourceRecord, Vertical
+from app.accounts.models import AccountFact, ActionAudit, SourceRecord, StorageClass, Vertical
 from app.auth.models import Role
 from app.auth.service import Actor
 from app.campaigns.models import Campaign
@@ -301,6 +301,30 @@ def test_eval_04_expired_contradicted_and_metadata_only_are_never_supported(
     assert final["state"] == "FAILED" and final["still_displayed_failures"] >= 3  # non-supported items are failures
     # The lapsing item was usable when frozen, so the numerator drop above is caused by its expiry.
     assert any(i["account_id"] == str(expiring) and i["eligibility_at_freeze"] == "usable" for i in items)
+
+
+def test_eval_04_withdrawn_source_rights_are_never_supported_or_counted(
+    app: FastAPI, client: TestClient, team: Team, operator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    team.schools(30)
+    run = create(client, operator, seed="revoked").json()
+    items = detail(client, run["id"])["item_list"]
+    assert items and {i["eligibility_at_freeze"] for i in items} == {"usable"}
+    first, second, *rest = items
+    assert judge(client, operator, run["id"], first, "supported").status_code == 200  # rights still permitted
+
+    # The provider's rights are withdrawn for anything beyond metadata: none of this evidence may be displayed now.
+    withdrawn = policy.ProviderPolicy(frozenset({StorageClass.METADATA_ONLY}), allow_http=True)
+    monkeypatch.setitem(policy.PROVIDERS, "first_party_website", withdrawn)
+    refused = judge(client, operator, run["id"], second, "supported")
+    assert refused.status_code == 409 and "revoked" in refused.json()["error"]["message"]
+    for item in [second, *rest]:
+        assert judge(client, operator, run["id"], item, "unverifiable").status_code == 200
+    final = finalize(client, operator, run["id"]).json()
+    assert (final["numerator"], final["denominator"]) == (0, len(items))  # the earlier "supported" no longer counts
+    assert final["state"] == "FAILED"
+    frozen_now = detail(client, create(client, operator, seed="revoked-later").json()["id"])["item_list"]
+    assert frozen_now and {i["eligibility_at_freeze"] for i in frozen_now} == {"revoked"}
 
 
 # --- EVAL-05 / 06 ---------------------------------------------------------------------------------------------------

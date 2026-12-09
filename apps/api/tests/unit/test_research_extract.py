@@ -54,6 +54,33 @@ def test_html_is_reduced_to_visible_text_and_active_content_is_dropped() -> None
     assert doc.sha256 == hashlib.sha256(doc.text.encode()).hexdigest() and doc.language == "en"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        '<p>Welcome.</p><script>var s = "We have 40 campuses.";',  # never closed: runs to the end
+        "<p>Welcome.</p><style>p::after { content: 'We have 40 campuses.' }",
+        "<p>Welcome.</p><!-- We have 40 campuses.",
+        "<p>Welcome.</p><div hidden><p>We have 40 campuses.</p></div>",
+        '<p>Welcome.</p><div style="color: red; display:none"><div>x</div><p>We have 40 campuses.</p></div>',
+        "<p>Welcome.</p><SECTION STYLE='Visibility : Hidden'>We have 40 campuses.</SECTION>",
+        '<p>Welcome.</p><div hidden=""><p>We have 40 campuses.</p>',  # hidden and never closed: hides the rest
+    ],
+)
+def test_unclosed_active_content_and_hidden_elements_are_not_visible_text(body: str) -> None:
+    doc = documents.normalize(raw(body), 60_000)
+    assert doc.text == "Welcome."
+    assert extract.extract(doc.text).proposals == []  # no campus_count from text a visitor cannot see
+
+
+def test_hidden_element_removal_keeps_visible_siblings_and_ignores_lookalike_attributes() -> None:
+    doc = documents.normalize(
+        raw('<p class="hidden" title="hidden">Shown.</p><div hidden><div>gone</div></div><p>After.</p>'
+            '<input type="hidden" value="secret"><span hidden/>Tail'),
+        60_000,
+    )  # fmt: skip
+    assert doc.text == "Shown.\nAfter.\nTail"
+
+
 def test_normalized_text_respects_the_remaining_character_budget() -> None:
     doc = documents.normalize(raw("A" * 5000, "text/plain"), 1200)
     assert (len(doc.text), doc.truncated) == (1200, True)

@@ -4,8 +4,10 @@ There is no URL fetch here. A document comes from a `DocumentFetcher` keyed by
 `(provider, external_key)`. Only the synthetic fixture fetcher is enabled; any
 other provider fails closed with `live_fetch_not_authorized` until a live
 source is rights-reviewed. Validation refuses compressed, oversized,
-non-text, PDF/image and undecodable bodies. HTML is reduced to visible text;
-scripts, styles and comments are dropped and never executed or stored.
+non-text, PDF/image and undecodable bodies. HTML is reduced to visible text:
+scripts, styles and comments (even when left unclosed) and elements hidden by a
+`hidden` attribute or an inline `display: none` / `visibility: hidden` style are
+dropped, never executed and never stored.
 Normalized text lives in memory for one run only.
 """
 
@@ -74,11 +76,49 @@ class FixtureDocumentFetcher:
         return RawDocument(doc["content_type"], doc.get("content_encoding"), doc["body"].encode("utf-8"), now)
 
 
-_SKIP_BLOCKS = re.compile(r"(?is)<(script|style|noscript|template|iframe|object)\b.*?</\1\s*>|<!--.*?-->")
+# An unclosed script/style/... block or comment runs to the end of the document: its text is never visible.
+_SKIP_BLOCKS = re.compile(r"(?is)<(script|style|noscript|template|iframe|object)\b.*?(?:</\1\s*>|\Z)|<!--.*?(?:-->|\Z)")
+_OPEN_TAG = re.compile(r"<([a-zA-Z][a-zA-Z0-9-]*)((?:\s[^>]*)?)>")
+_ATTRIBUTE = re.compile(r"""([^\s=/>"']+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?""")
+_HIDING_STYLE = re.compile(r"(?i)display\s*:\s*none|visibility\s*:\s*hidden")
+_VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+                   "wbr"})  # fmt: skip
 _BREAKS = re.compile(r"(?i)<\s*(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\b[^>]*>")
 _TAGS = re.compile(r"(?s)<[^>]*>")
 _SPACES = re.compile(r"[ \t ]+")
 _FORBIDDEN = re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f‪-‮⁦-⁩‎‏]")
+
+
+def _hides(attributes: str) -> bool:
+    """True for a `hidden` attribute or an inline style with `display: none` / `visibility: hidden`."""
+    for name, value in _ATTRIBUTE.findall(attributes):
+        lowered = name.lower()
+        if lowered == "hidden" or (lowered == "style" and _HIDING_STYLE.search(value)):
+            return True
+    return False
+
+
+def _drop_hidden(markup: str) -> str:
+    """Remove hidden elements and everything inside them. A hidden element whose end tag is missing hides the rest."""
+    kept: list[str] = []
+    position = kept_from = 0
+    while (opening := _OPEN_TAG.search(markup, position)) is not None:
+        name, attributes = opening.group(1).lower(), opening.group(2)
+        if not _hides(attributes):
+            position = opening.end()
+            continue
+        end = opening.end()
+        if name not in _VOID and not attributes.rstrip().endswith("/"):
+            depth, end = 1, len(markup)
+            same_name = re.compile(rf"(?i)<(/?){re.escape(name)}(?=[\s/>])[^>]*>")
+            for tag in same_name.finditer(markup, opening.end()):
+                depth += -1 if tag.group(1) else 1
+                if depth == 0:
+                    end = tag.end()
+                    break
+        kept += [markup[kept_from : opening.start()], " "]
+        position = kept_from = end
+    return "".join([*kept, markup[kept_from:]])
 
 
 def _arabic_ratio(text: str) -> float:
@@ -101,7 +141,7 @@ def normalize(raw: RawDocument, budget_chars: int) -> NormalizedDocument:
     except UnicodeDecodeError:
         raise DocumentError("undecodable_body") from None
     if media == "text/html":
-        decoded = _SKIP_BLOCKS.sub(" ", decoded)
+        decoded = _drop_hidden(_SKIP_BLOCKS.sub(" ", decoded))
         decoded = _BREAKS.sub("\n", decoded)
         decoded = html.unescape(_TAGS.sub(" ", decoded))
     text = _FORBIDDEN.sub(" ", unicodedata.normalize("NFKC", decoded))

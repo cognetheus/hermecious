@@ -28,8 +28,8 @@ Decision record: [ADR-018](../adr/ADR-018-four-axis-qualification.md). Code: `ap
 
 | Claim type | Value | Effect |
 |---|---|---|
-| `hard_disqualifier` | `{reason: school_closed \| not_a_school \| outside_service_area \| declined_vendor_contact}` | `exclude` when cited, current and auditable |
-| `review_deferral` | `{reason: asked_to_reconnect_later \| contract_in_place \| budget_cycle \| term_in_progress, until: YYYY-MM-DD}` | `nurture` while in force when cited. Nothing is scheduled |
+| `hard_disqualifier` | `{reason: school_closed \| not_a_school \| outside_service_area \| declined_vendor_contact}` | `exclude` when cited, current and auditable. Withdrawn source rights (`revoked`) or a held campus link (`held`) never lift it: such a disqualifier still excludes and refuses other overrides (409) |
+| `review_deferral` | `{reason: asked_to_reconnect_later \| contract_in_place \| budget_cycle \| term_in_progress, until: YYYY-MM-DD}` | `nurture` while in force when cited (not lifted by `revoked` or `held`). Nothing is scheduled |
 
 Both drive decisions **only** when they are source-supported, current and auditable. An unverified entry (hypothesis, disputed, stale or metadata-only; a `review_deferral` only while its `until` date is still in the future) yields `investigate` with a blocker and a question. It never yields `exclude` or `nurture` (rubric `school-qualification-1.1`).
 

@@ -493,7 +493,7 @@ def test_draft_03_observations_cite_only_the_schools_own_associated_page(
     website = team.account("Website School", "Gulberg", [("campus_count", {"count": 2})])
     with db(app) as session:
         for account_id, expected in ((manual, 0), (website, 1)):
-            facts, _ = signal_service.evidence(session, team.org, account_id)
+            facts, _ = signal_service.evidence(session, team.org, account_id, app.state.clock.now())
             assert len(drafts_service.attributable(session, team.org, account_id, facts)) == expected
 
     # Another account's fact cites this school's page: for that account the page is tied only through the fact,
@@ -516,9 +516,9 @@ def test_draft_03_observations_cite_only_the_schools_own_associated_page(
         )
     _manual_fact(app, org, other, "campus_count", {"count": 3})
     with db(app) as session:
-        facts, _ = signal_service.evidence(session, org.id, other)
+        facts, _ = signal_service.evidence(session, org.id, other, app.state.clock.now())
         assert len(facts) == 2 and drafts_service.attributable(session, org.id, other, facts) == set()
-        own, _ = signal_service.evidence(session, org.id, account)
+        own, _ = signal_service.evidence(session, org.id, account, app.state.clock.now())
         assert drafts_service.attributable(session, org.id, account, own)  # its own aliased page still counts
         row = session.get(Campaign, uuid.UUID(campaign["id"]))
         other_account = session.get(Account, other)

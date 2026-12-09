@@ -106,7 +106,7 @@ def assess(
         raise Conflict("archived accounts are not assessed")
     snapshot, _ = signal_service.generate(db, actor=actor, clock=clock, account_id=account_id)
     now = clock.now()
-    facts, _links = signal_service.evidence(db, org, account_id)
+    facts, _links = signal_service.evidence(db, org, account_id, now)
     offer = offer_view(db, org, account, offer_id)
     result = rubric.assess(facts, snapshot.signals_json["signals"], offer, now)
     digest = rubric.input_digest(snapshot.input_digest, offer, facts, now, identity(db, org, account))
@@ -178,8 +178,8 @@ def override(
     if not changes:
         raise InvalidRequest("an override must change the decision or a dimension")
     now = clock.now()
-    facts, _ = signal_service.evidence(db, org, account_id)
-    hard = [f for f in facts if f.claim_type == "hard_disqualifier" and signal_rubric.eligibility(f, now) == "usable"]
+    facts, _ = signal_service.evidence(db, org, account_id, now)
+    hard = rubric.binding_hard_disqualifiers(facts, now)  # withdrawn rights or a held link never lift it
     if hard and changes.get("decision", latest.decision) != "exclude":
         raise Conflict("a cited hard disqualifier is recorded; this account must stay excluded")
     if changes.get("delivery_fit") == "strong" and not _offer_supports_strong(db, org, account, latest):
@@ -240,7 +240,7 @@ def view(row: Assessment) -> dict[str, Any]:
 
 
 def current_digest(db: Session, org: uuid.UUID, account: Account, offer_id: uuid.UUID | None, now: datetime) -> str:
-    facts, links = signal_service.evidence(db, org, account.id)
+    facts, links = signal_service.evidence(db, org, account.id, now)
     signal_digest, _ = signal_rubric.input_digest(facts, now, links)
     try:
         offer = offer_view(db, org, account, offer_id)
