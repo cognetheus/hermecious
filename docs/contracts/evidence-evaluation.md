@@ -16,7 +16,7 @@ Decision record: [ADR-019](../adr/ADR-019-evidence-quality-evaluation.md). Code:
 
 `sampled_accounts` lists the frozen sample in order: `{account_id, canonical_name, locality, provenance_now (real | synthetic | unsourced), claims}`. Accounts with `claims: 0` display no claim but still count toward the sample.
 
-Runs and items are immutable in the database (migration 0039). A finalized run cannot change at all, and nothing can change a run's frozen sample. While a run is open, only an item's `verdict` and `version` can change. Verdicts and remediations are append-only.
+Runs and items are immutable in the database (migration 0032). A finalized run cannot change at all, and nothing can change a run's frozen sample. While a run is open, only an item's `verdict` and `version` can change. Verdicts and remediations are append-only.
 
 ## Reported counts
 

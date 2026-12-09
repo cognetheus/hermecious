@@ -5,7 +5,7 @@
 `evidence_eval_verdicts`: append-only human verdict revisions.
 `evidence_eval_remediations`: append-only links from a failed item to the P1.4 correction that withdrew it.
 
-Triggers (migration 0039) keep runs and items immutable: a finalized run never changes, a run's frozen sample never
+Triggers (migration 0032) keep runs and items immutable: a finalized run never changes, a run's frozen sample never
 changes, no run or item is ever deleted, and only an item's verdict and version move while its run is open.
 """
 

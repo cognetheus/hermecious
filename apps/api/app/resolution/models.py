@@ -201,7 +201,7 @@ class IdentityDecision(Base):
     reverses_decision_id: Mapped[uuid.UUID | None]
     request_id: Mapped[str | None] = mapped_column(String(64))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    # What the reviewer decided on (migration 0037; NULL on decisions recorded before it): the suggestion's source
+    # What the reviewer decided on (migration 0031; NULL on decisions recorded before it): the suggestion's source
     # record ids, plus its version, revisions, reasons and features at the moment the command was accepted.
     evidence_source_record_ids: Mapped[list[str] | None] = mapped_column(JSONB)
     evidence_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)

@@ -48,7 +48,7 @@ class Offer(Base):
         CheckConstraint("code ~ '^[a-z][a-z0-9_]{2,99}$'", name="code_format"),
         CheckConstraint("version >= 1", name="version_positive"),
         CheckConstraint("status <> 'published' OR published_revision_id IS NOT NULL", name="published_has_revision"),
-        # Revision pointers stay inside the organization AND on this offer (migration 0034); created after
+        # Revision pointers stay inside the organization AND on this offer (migration 0030); created after
         # offer_revisions (cycle).
         ForeignKeyConstraint(
             ["organization_id", "id", "current_draft_revision_id"],
@@ -83,7 +83,7 @@ class OfferRevision(Base):
         UniqueConstraint("organization_id", "offer_id", "revision"),
         UniqueConstraint("organization_id", "id"),
         UniqueConstraint("organization_id", "offer_id", "id"),
-        # No split-brain: at most one published revision per offer, whatever writes the row (migration 0034).
+        # No split-brain: at most one published revision per offer, whatever writes the row (migration 0030).
         Index(
             "uq_offer_revisions_one_published", "offer_id", unique=True, postgresql_where=text("state = 'published'")
         ),

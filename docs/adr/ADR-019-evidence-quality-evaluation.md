@@ -74,7 +74,7 @@ Audit group G10 (2026-12-09) tightened the following. Each one only closes or ha
 2. **Sample manifest (F105).** The run detail and report now include `sampled_accounts`: every sampled account, in frozen order, with its name, locality, current provenance and number of displayed claims. Accounts with no displayed claim are included.
 3. **Override dimensions (F108).** For a P3.3 dimension a reviewer changed, the frozen item states the reviewer's reason ("Reviewer override: …") and cites the reviewer's evidence. It no longer shows the machine reason and facts.
 4. **Redaction (F109).** Verdict and remediation reasons are scrubbed of phone numbers and emails when written, matching approvals and contact reviews.
-5. **Database immutability (F112, migration 0039).** A finalized run cannot be updated or deleted. A run's frozen sample (seed, accounts, fingerprint, corpus counts) cannot change at all. Frozen items cannot be deleted. Only an item's `verdict` and `version` can change, and only while its run is open.
+5. **Database immutability (F112, migration 0032).** A finalized run cannot be updated or deleted. A run's frozen sample (seed, accounts, fingerprint, corpus counts) cannot change at all. Frozen items cannot be deleted. Only an item's `verdict` and `version` can change, and only while its run is open.
 
 **Open question for the owner (F102, not implemented):** should the 90% threshold also apply to the baseline that a `post_remediation` run (or a fresh baseline after remediation) follows? Today a 10/30 baseline whose 20 failures are withdrawn can be followed by a 10/10 run that opens the gate. Safe default until the owner decides: no change to the code. The gate stays closed in production today because EVAL-07 has not run.
 

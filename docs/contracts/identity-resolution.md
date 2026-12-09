@@ -66,7 +66,7 @@ pending ──confirm──▶ confirmed ──undo──▶ undone ──(confi
 
 **Undo and links.** A suggestion's active link is either the P2.3 link made by confirming a candidate→account pair, or a P2.4 *twin link*: when a confirmed candidate↔candidate pair's other listing is already admitted, `accept_new` joins this listing to that account with a link carrying the suggestion id (ADR-015). Undo checks held facts against the source of **the linked listing** (`link.candidate_id`, which may be the right candidate), never against the other listing. Undo ends only the link; the listing's P2.4 review row keeps its historical `accepted` decision and the candidate keeps `admitted`, and any later admission of it goes through review again (an undone `suggest_review` suggestion blocks `accept_new` until it is decided).
 
-## Tables (migration 0008; decision evidence 0037)
+## Tables (migration 0008; decision evidence 0031)
 
 **`identity_suggestions`**
 - Unique on `(org, left, right, algorithm_version)` or `(org, left, account, algorithm_version)`.
@@ -76,7 +76,7 @@ pending ──confirm──▶ confirmed ──undo──▶ undone ──(confi
 **`identity_decisions`**
 - Append-only (a trigger raises on UPDATE or DELETE).
 - Unique on `(org, command_id)`.
-- Since migration 0037: `evidence_source_record_ids` and `evidence_json` (suggestion version, algorithm, resolution, reason codes, features, left/right revisions and `evidence_changed_at` as the reviewer saw them). NULL on decisions recorded earlier. `GET /suggestions/{id}` returns them per decision as `evidence_source_record_ids` and `evidence`; the `identity.decision` audit carries the source ids.
+- Since migration 0031: `evidence_source_record_ids` and `evidence_json` (suggestion version, algorithm, resolution, reason codes, features, left/right revisions and `evidence_changed_at` as the reviewer saw them). NULL on decisions recorded earlier. `GET /suggestions/{id}` returns them per decision as `evidence_source_record_ids` and `evidence`; the `identity.decision` audit carries the source ids.
 
 **`candidate_account_links`**
 - One active link per candidate (partial unique index).

@@ -71,7 +71,7 @@ Numbers are shown masked. A raw number never leaves the server. Nothing is creat
 
 This amendment does not change the status line above.
 
-- **§2, unread order (migration 0043).** Unread and review state now compare against **projection order**, not P5.2 arrival order. The problem it fixes: a message could be parked and re-queued, or held by a killed worker, while a later one was processed and reviewed. That message was then projected with an arrival number at or below the review marker, so it was silently "reviewed".
+- **§2, unread order (migration 0033).** Unread and review state now compare against **projection order**, not P5.2 arrival order. The problem it fixes: a message could be parked and re-queued, or held by a killed worker, while a later one was processed and reviewed. That message was then projected with an arrival number at or below the review marker, so it was silently "reviewed".
   - Each inbound message gets the next position of its thread (`inbox_positions`) under the thread row lock, in the processor's transaction.
   - `last_inbound_seq`, `reviewed_through_seq` and an entry's `seq` are positions.
   - A review sent from a page loaded before a late message was projected cannot cover that message.

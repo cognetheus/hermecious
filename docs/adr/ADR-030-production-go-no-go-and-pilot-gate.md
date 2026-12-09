@@ -133,7 +133,7 @@ This amendment does not change the status line above. Every change fails closed.
   5. A change found after the Meta read also ends as `stopped_before_send`, with the cause in the message and in the `release.pilot_stopped` audit entry.
 - **Conversation ownership (P6.3).** A pilot confirm is denied, or stopped, when the contact's P5.4 thread on this connection has a P6.3 owner state of `paused` or `blocked`.
 - **Audit.** Denials, expiries, cancellations and stops are audited as `release.pilot_denied`, `release.pilot_expired`, `release.pilot_cancelled` and `release.pilot_stopped`.
-- **Readiness (§1).** A new owner attestation kind, `meta_app_permissions`, covers RELEASE-01 "identity/permissions" (migration 0043). It is `BLOCKED_EXTERNAL` until attested.
+- **Readiness (§1).** A new owner attestation kind, `meta_app_permissions`, covers RELEASE-01 "identity/permissions" (migration 0033). It is `BLOCKED_EXTERNAL` until attested.
 - **Review page.** The page now shows:
   - the masked provider identity;
   - today's used and remaining pilot capacity;

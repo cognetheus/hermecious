@@ -101,7 +101,7 @@ All routes are under `/api/v1/inbox/whatsapp`. Only owners and operators can use
 | `POST /threads/{id}/review` | `{through_seq}` → `{reviewed_through_seq, version, changed}`. Monotonic and clamped; audited once |
 | `POST /rebuild` (owner) | 202 `{job_id}`: the `inbox.rebuild` job recomputes threads from the source tables |
 
-`last_inbound_seq`, `reviewed_through_seq` and an inbound entry's `seq` are positions in the thread's projection order (1, 2, 3, ...), not P5.2 arrival numbers. A message that is projected after a review always gets a higher position, so it stays unread (migration 0043).
+`last_inbound_seq`, `reviewed_through_seq` and an inbound entry's `seq` are positions in the thread's projection order (1, 2, 3, ...), not P5.2 arrival numbers. A message that is projected after a review always gets a higher position, so it stays unread (migration 0033).
 
 **Entry shapes:**
 - **inbound:** `{type: "inbound", id, at, seq, kind, text|null, content, truncated, stop_signal, provenance: "verified_inbound"}`. `content` is one of `available`, `not_retained`, `expired`, `unreadable`, `not_text` or `empty` (a text message whose payload had no text, or a non-string body).

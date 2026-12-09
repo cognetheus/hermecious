@@ -3,8 +3,8 @@
 Additive and nullable: decisions recorded before this revision keep NULL (their evidence was not captured and is
 not reconstructed). The append-only trigger on `identity_decisions` is untouched; adding columns is not an UPDATE.
 
-Revision ID: 0037
-Revises: 0029
+Revision ID: 0031
+Revises: 0030
 Create Date: 2026-12-09
 """
 
@@ -15,8 +15,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision: str = "0037"
-down_revision: str | None = "0029"
+revision: str = "0031"
+down_revision: str | None = "0030"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

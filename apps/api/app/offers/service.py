@@ -177,7 +177,7 @@ def publish(
         previous = db.get(OfferRevision, offer.published_revision_id)
         if previous is not None and previous.state == RevisionState.PUBLISHED:
             previous.state = RevisionState.RETIRED
-            db.flush()  # retire first: the database allows one published revision per offer (migration 0034)
+            db.flush()  # retire first: the database allows one published revision per offer (migration 0030)
     revision.state = RevisionState.PUBLISHED
     revision.approved_by = actor.user_id
     revision.approved_at = now

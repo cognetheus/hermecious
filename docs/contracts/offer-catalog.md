@@ -2,14 +2,14 @@
 
 Hermecious must know what the products can actually do, what is only planned, and which statements the owner has authorized for sales. A sales draft must never turn a brainstorm into a promise.
 
-Code: `apps/api/app/offers/`. Migrations `0004` and `0034`. UI: `/offers`, `/offers/{id}`.
+Code: `apps/api/app/offers/`. Migrations `0004` and `0030`. UI: `/offers`, `/offers/{id}`.
 
 ## Model
 
 | Table | Purpose |
 |---|---|
-| `offers` | One sellable offer per `(organization_id, code)`, under a vertical (`schools`). `status` is draft, published or archived. `version` is the optimistic-concurrency counter. It holds pointers to `current_draft_revision_id` and `published_revision_id`. Both are composite FKs over `(organization_id, id, *_revision_id)` → `offer_revisions(organization_id, offer_id, id)` (migration `0034`), so a pointer can only name a revision of the same offer in the same organization |
-| `offer_revisions` | **Append-only** content snapshots, numbered `revision` 1, 2, … per offer. `state` is draft, published or retired. `content_sha256` is the SHA-256 of the canonical JSON content. Creator and approver are organization-scoped user FKs, and approval timestamps are recorded. A partial unique index (`uq_offer_revisions_one_published`, migration `0034`) allows at most one `published` revision per offer, whatever writes the row |
+| `offers` | One sellable offer per `(organization_id, code)`, under a vertical (`schools`). `status` is draft, published or archived. `version` is the optimistic-concurrency counter. It holds pointers to `current_draft_revision_id` and `published_revision_id`. Both are composite FKs over `(organization_id, id, *_revision_id)` → `offer_revisions(organization_id, offer_id, id)` (migration `0030`), so a pointer can only name a revision of the same offer in the same organization |
+| `offer_revisions` | **Append-only** content snapshots, numbered `revision` 1, 2, … per offer. `state` is draft, published or retired. `content_sha256` is the SHA-256 of the canonical JSON content. Creator and approver are organization-scoped user FKs, and approval timestamps are recorded. A partial unique index (`uq_offer_revisions_one_published`, migration `0030`) allows at most one `published` revision per offer, whatever writes the row |
 
 **Immutability is enforced by the database.** Trigger `offer_revisions_immutable` refuses:
 - `DELETE`;
@@ -135,4 +135,4 @@ The seed cannot be published as-is. The owner must add evidence-backed claims in
 
 ## Rollback
 
-On a disposable database, downgrading one step below migration `0034` restores the organization-only revision pointers and drops the one-published index, and `alembic downgrade 0003` removes the offer tables, the trigger and the additive `users` constraint. On data-bearing databases, published revisions are historical approvals: back up and prefer a forward repair. **Never erase approved revisions** to simplify a deployment.
+On a disposable database, downgrading one step below migration `0030` restores the organization-only revision pointers and drops the one-published index, and `alembic downgrade 0003` removes the offer tables, the trigger and the additive `users` constraint. On data-bearing databases, published revisions are historical approvals: back up and prefer a forward repair. **Never erase approved revisions** to simplify a deployment.
