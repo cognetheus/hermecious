@@ -91,6 +91,11 @@ CORE_CONSTRAINTS = {
     "fk_account_facts_org_source",
     "fk_account_aliases_org_account",
     "fk_account_aliases_org_source",
+    "fk_account_facts_org_supersedes",
+    "fk_account_facts_org_recorder",
+    "fk_action_audits_org_actor",
+    "ck_account_facts_correction_has_reason",
+    "ck_account_facts_reason_length",
     "ck_account_facts_supported_requires_source",
     "ck_source_records_payload_requires_full_rights",
     "uq_accounts_organization_id_id",
@@ -187,3 +192,24 @@ def test_downgrade_past_0016_refuses_while_a_suppression_exists(scratch_database
     assert "refusing to drop suppression_entries" in down.stderr
     with psycopg.connect(plain(scratch_database_url)) as conn:
         assert conn.execute("SELECT count(*) FROM suppression_entries WHERE id = %s", (row[0],)).fetchone() == (1,)
+
+
+def test_interrupted_migration_rolls_back_and_can_be_retried(scratch_database_url: URL) -> None:
+    """P1.2.4 failure path: a revision that fails part-way leaves no partial schema and the version unmoved."""
+    assert alembic("upgrade", "0002", database_url=scratch_database_url).returncode == 0
+    # 0003 creates account_facts last; a pre-existing table of that name makes it fail after the other tables.
+    with psycopg.connect(plain(scratch_database_url), autocommit=True) as conn:
+        conn.execute("CREATE TABLE account_facts (blocker integer)")
+    failed = alembic("upgrade", "0003", database_url=scratch_database_url)
+    assert failed.returncode != 0
+    assert "account_facts" in failed.stderr and "already exists" in failed.stderr
+    assert current_revision(scratch_database_url) == ["0002"]
+    tables, *_ = catalog(scratch_database_url)
+    assert not ({"verticals", "areas", "accounts", "source_records", "account_aliases"} & tables)
+    with psycopg.connect(plain(scratch_database_url), autocommit=True) as conn:
+        conn.execute("DROP TABLE account_facts")
+    retried = alembic("upgrade", "0003", database_url=scratch_database_url)
+    assert retried.returncode == 0, retried.stderr
+    assert current_revision(scratch_database_url) == ["0003"]
+    tables, _, _, verticals = catalog(scratch_database_url)
+    assert tables >= CORE_TABLES and verticals == ["schools"]

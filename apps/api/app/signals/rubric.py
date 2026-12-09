@@ -115,6 +115,14 @@ def _is_unknown_value(fact: EvidenceFact) -> bool:
     return value.get("type") == "unknown" or value.get("holder") == "unknown" or value.get("status") == "unknown"
 
 
+# Quoted source text must not be able to close the quotation and speak in the brief's own voice.
+_QUOTE_MARKS = str.maketrans({"“": "'", "”": "'", "„": "'", "‟": "'", '"': "'"})
+
+
+def _unquoted(text: str) -> str:
+    return text.translate(_QUOTE_MARKS)
+
+
 def _describe(fact: EvidenceFact) -> str:
     v = fact.value
     match fact.claim_type:
@@ -125,7 +133,7 @@ def _describe(fact: EvidenceFact) -> str:
         case "decision_authority":
             return f"decision authority: {str(v.get('holder')).replace('_', ' ')}"
         case "public_workflow_signal":
-            return f"“{v.get('signal')}”"
+            return f"“{_unquoted(str(v.get('signal')))}”"
         case "public_contact_channel":
             return str(v.get("channel")).replace("_", " ")
         case "school_levels":

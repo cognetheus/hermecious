@@ -86,3 +86,10 @@ Accept or reject, with a reason, `expected_version` and an idempotency key.
 - **Stop:** stop scheduling runs, or remove the fetcher.
 - **Keep:** runs, claims and facts are retained. Facts are corrected through the P1.4 chain.
 - **Schema:** downgrade 0010 only on a disposable database.
+
+## Amendment (proposed, awaiting owner; 2026-12-09, audit F080)
+
+Section 6 stored excerpts once, but only the research run view re-checked rights when rendering. The account Evidence view kept showing the copy in `account_facts.evidence_excerpt` after the source's retention TTL lapsed.
+
+- **Render-time withholding (implemented, fail closed):** the account detail (`accounts.service.get_account_with_evidence`, `GET /api/v1/accounts/{id}`) now returns `evidence_excerpt: null` and sets `evidence_excerpt_withheld_reason` in three cases. `source_rights_expired` means the source's `expires_at` has passed. `source_rights_not_permitted` means the provider is off the allowlist or the storage class is no longer `full_allowed`. `source_not_found` means the source is missing. The stale label is kept. The stored row is not changed, because facts are append-only.
+- **Not implemented:** a retention job that nulls expired excerpts in `research_claims` and `account_facts`. Rows in `account_facts` are append-only, so purging them needs an owner decision about the append-only trigger.

@@ -40,17 +40,17 @@ export async function createAccount(page: Page, name: string, locality = "Johar 
 }
 
 /** Same-origin API call from the logged-in page, with a fresh in-memory CSRF token. */
-export async function apiPost(page: Page, path: string, body: unknown): Promise<number> {
+export async function apiPost(page: Page, path: string, body: unknown, method: "POST" | "PATCH" = "POST"): Promise<number> {
   return page.evaluate(
-    async ({ path, body }) => {
+    async ({ path, body, method }) => {
       const csrf = (await (await fetch("/api/v1/auth/csrf")).json()).csrf_token as string;
       const response = await fetch(path, {
-        method: "POST",
+        method,
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
         body: JSON.stringify(body),
       });
       return response.status;
     },
-    { path, body },
+    { path, body, method },
   );
 }

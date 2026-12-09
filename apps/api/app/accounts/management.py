@@ -100,6 +100,9 @@ def decode_cursor(cursor: str, filter_digest: str) -> tuple[datetime, uuid.UUID]
         raise InvalidRequest("cursor is invalid")
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        # A crafted token can carry any JSON: require the exact shape before parsing any field.
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ("u", "i", "f")):
+            raise ValueError
         position = (datetime.fromisoformat(data["u"]), uuid.UUID(data["i"]))
         if data.get("v") != 1 or position[0].tzinfo is None:
             raise ValueError

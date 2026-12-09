@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 
-import { CLAIM_TEMPLATES, PROVIDERS, type Source } from "../../../lib/accounts";
+import { CLAIM_TEMPLATES, claimTemplate, PROVIDERS, type Source } from "../../../lib/accounts";
 
 /** Reads the shared fact fields from a submitted form into an API body. */
 export function factBody(form: FormData): { body?: Record<string, unknown>; error?: string } {
@@ -54,7 +54,7 @@ export default function FactFields({
   fixedClaimType?: boolean;
 }) {
   const [type, setType] = useState(claimType ?? "campus_count");
-  const [value, setValue] = useState(JSON.stringify(CLAIM_TEMPLATES[type] ?? {}));
+  const [value, setValue] = useState(() => JSON.stringify(claimTemplate(type)));
   const [mode, setMode] = useState<"none" | "existing" | "new">("none");
 
   return (
@@ -71,7 +71,7 @@ export default function FactFields({
             value={type}
             onChange={(e) => {
               setType(e.target.value);
-              setValue(JSON.stringify(CLAIM_TEMPLATES[e.target.value] ?? {}));
+              setValue(JSON.stringify(claimTemplate(e.target.value)));
             }}
           >
             {Object.keys(CLAIM_TEMPLATES).map((t) => (

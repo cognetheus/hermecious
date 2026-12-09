@@ -51,6 +51,7 @@ export type Fact = {
   is_stale: boolean;
   is_current: boolean;
   evidence_excerpt: string | null;
+  evidence_excerpt_withheld_reason: string | null;
   source: Source | null;
   supersedes_fact_id: string | null;
   superseded_by_fact_id: string | null;
@@ -79,8 +80,33 @@ export const CLAIM_TEMPLATES: Record<string, Record<string, unknown>> = {
   website_presence: { status: "unknown" },
   public_contact_channel: { channel: "website_form" },
   hard_disqualifier: { reason: "school_closed" },
-  review_deferral: { reason: "asked_to_reconnect_later", until: "2027-01-31" },
+  // `until` is filled in by claimTemplate(): a literal date would silently lapse.
+  review_deferral: { reason: "asked_to_reconnect_later" },
 };
+
+export const DEFAULT_DEFERRAL_DAYS = 90;
+
+// Today's calendar date in Asia/Karachi (the business day the API's deferral check uses), as YYYY-MM-DD.
+export function karachiDate(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Karachi",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
+
+// The editable starting value for a claim type. A review deferral defaults to 90 days after today
+// (Asia/Karachi), so a deferral saved with the default is in force.
+export function claimTemplate(claimType: string, now: Date = new Date()): Record<string, unknown> {
+  const template = CLAIM_TEMPLATES[claimType] ?? {};
+  if (claimType !== "review_deferral") {
+    return template;
+  }
+  const today = new Date(`${karachiDate(now)}T00:00:00Z`);
+  today.setUTCDate(today.getUTCDate() + DEFAULT_DEFERRAL_DAYS);
+  return { ...template, until: today.toISOString().slice(0, 10) };
+}
 
 export const PROVIDERS = ["manual_entry", "owner_seed_list", "first_party_website", "google_places"] as const;
 
@@ -104,6 +130,14 @@ export function verificationLabel(fact: Fact): string {
     return "Hypothesis (not verified)";
   }
   return fact.verification_status;
+}
+
+// A failed API read, shown to the user: the API's own message and request ID when it sent an envelope.
+export function loadFailureText(what: string, status: number, body: unknown): string {
+  const error = (body as { error?: { message?: unknown; request_id?: unknown } } | null)?.error;
+  const message = typeof error?.message === "string" ? error.message : `HTTP ${status}`;
+  const requestId = typeof error?.request_id === "string" ? ` (request ${error.request_id})` : "";
+  return `Could not load ${what}: ${message}${requestId}`;
 }
 
 export function describeValue(value: Record<string, unknown>): string {

@@ -9,11 +9,19 @@ Contact details are not facts (contacts and consent are a separate model).
 from datetime import date
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
-from app.accounts.policy import PolicyViolation
+from app.accounts.policy import PolicyViolation, clean_text
 
-ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+
+def _safe_text(max_length: int) -> AfterValidator:
+    # Operator-entered free text reaches briefs and statements: NFKC-normalize, collapse whitespace and
+    # reject control and bidi-override characters, as excerpts and names are.
+    return AfterValidator(lambda value: clean_text(value, "claim text", max_length))
+
+
+ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300), _safe_text(300)]
+ProductName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100), _safe_text(100)]
 
 
 class _Claim(BaseModel):
@@ -58,7 +66,7 @@ class PublicWorkflowSignal(_Claim):
 class SoftwareInUse(_Claim):
     # "observed" names a product seen in a source; there is deliberately no "none".
     status: Literal["observed", "unknown"]
-    product: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)] | None = None
+    product: ProductName | None = None
 
     @property
     def is_unknown(self) -> bool:

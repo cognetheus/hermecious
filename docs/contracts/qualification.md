@@ -34,3 +34,5 @@ Decision record: [ADR-018](../adr/ADR-018-four-axis-qualification.md). Code: `ap
 Both drive decisions **only** when they are source-supported, current and auditable. An unverified entry (hypothesis, disputed, stale or metadata-only; a `review_deferral` only while its `until` date is still in the future) yields `investigate` with a blocker and a question. It never yields `exclude` or `nurture` (rubric `school-qualification-1.1`).
 
 `needs_reassessment` is true when the account's evidence, source rights, offer revision, deferral validity or identity has changed since the latest revision. Identity covers the name, city, locality, vertical and active linked discovery listings.
+
+A deferral is in force while `until` is after today's date in Asia/Karachi. A **new** `review_deferral` whose `until` is today or earlier is refused with 400 `VALIDATION_ERROR`, because it would be stored and never respected. A correction of an existing fact may still record a past date. The web form starts the `until` value at 90 days after today (Asia/Karachi) instead of a fixed date.

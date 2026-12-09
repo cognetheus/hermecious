@@ -65,6 +65,12 @@ _SECRET_PARAM = re.compile(
     r"(?i)^(token|access_token|id_token|auth|authorization|key|api_key|apikey|secret|password|passwd|pwd|"
     r"session|sessionid|sid|sig|signature|code|otp|x-amz-signature|x-goog-signature)$"
 )
+# Names that carry a secret wherever they appear in a parameter name (client_secret, refresh_token,
+# api-key, X-Amz-Credential, ...), plus any name ending in a "key" segment (access_key, private-key).
+_SECRET_PARAM_PART = re.compile(r"(?i)(token|secret|passw|signature|credential|api[-_]?key|jwt)|[-_.]key$")
+# A host whose last label is numeric is an IPv4 literal (WHATWG URL rules), including the short and
+# octal/hex forms that inet_aton accepts (127.1, 0x7f.0.0.1, 169.254.43518).
+_NUMERIC_LABEL = re.compile(r"(?i)^(0x[0-9a-f]*|[0-9]+)$")
 _FORBIDDEN_CHARS = re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f‪-‮⁦-⁩‎‏]")
 
 
@@ -106,19 +112,48 @@ def screen_url(url: str, provider: str) -> str:
         raise PolicyViolation("source URL has no host")
     if _is_internal_host(host):
         raise PolicyViolation("source URL points to a private or internal host")
-    if any(_SECRET_PARAM.match(name) for name, _ in parse_qsl(parts.query, keep_blank_values=True)):
+    if any(_is_secret_param(name) for name in _query_names(parts.query)):
         raise PolicyViolation("source URL contains secret-bearing query parameters")
     return url
+
+
+def _query_names(query: str) -> list[str]:
+    # Split on ';' too: some servers treat it as a separator, and parse_qsl no longer does.
+    return [name for piece in query.split(";") for name, _ in parse_qsl(piece, keep_blank_values=True)]
+
+
+def _is_secret_param(name: str) -> bool:
+    return bool(_SECRET_PARAM.match(name) or _SECRET_PARAM_PART.search(name))
 
 
 def _is_internal_host(host: str) -> bool:
     if host in _BLOCKED_HOSTS or host.endswith(_BLOCKED_SUFFIXES):
         return True
+    if "%" in host:
+        return True  # percent-encoded hosts and IPv6 zone IDs are never stored
+    bare = host.strip("[]")
+    if ":" not in bare and _NUMERIC_LABEL.match(bare.rsplit(".", 1)[-1]):
+        # Numeric host: only a canonical dotted-quad is accepted, and only if public. Short, octal
+        # and hex forms are refused outright because resolvers expand them to other addresses.
+        try:
+            return not _is_public_ip(ipaddress.IPv4Address(bare))
+        except ValueError:
+            return True
     try:
-        address = ipaddress.ip_address(host.strip("[]"))
+        address = ipaddress.ip_address(bare)
     except ValueError:
         return "." not in host  # single-label intranet names
-    return not address.is_global
+    return not _is_public_ip(address)
+
+
+def _is_public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address):
+        embedded = address.ipv4_mapped or address.sixtofour
+        if embedded is None and int(address) >> 32 == 0:
+            embedded = ipaddress.IPv4Address(int(address))  # deprecated IPv4-compatible ::a.b.c.d
+        if embedded is not None and not _is_public_ip(embedded):
+            return False
+    return address.is_global and not address.is_multicast and not address.is_reserved
 
 
 def check_excerpt(excerpt: str | None, storage_class: str | None) -> str | None:

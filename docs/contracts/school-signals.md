@@ -24,6 +24,7 @@ Each `Signal` contains:
 ## Rules worth remembering
 
 - **Unknown stays unknown.** It is never "no", "weak" or "false".
+- **Quoted text stays quoted.** A workflow-signal value appears inside “…” in the `statement`. Any quotation mark inside the value (“ ” „ ‟ ") is replaced with `'`, so the value cannot close the quote and speak in the brief's own voice. On input, signal text is NFKC-normalized and control and bidi characters are rejected (`claims.py`).
 - **What notices do not show:**
   - a reception or online admission notice says nothing about internal tools;
   - fee instructions say nothing about reconciliation or arrears;
