@@ -224,6 +224,22 @@ def test_audit_trunk_zero_rule_leaves_zero_filled_fixtures_and_other_countries_i
         addresses.canonical("+92 (0)")
 
 
+@pytest.mark.parametrize(
+    ("raw", "e164"),
+    [
+        ("(0)300 1234567", "+923001234567"),  # local number, bracketed trunk 0: no country code before it
+        ("(۰)۳۰۰ ۱۲۳۴۵۶۷", "+923001234567"),
+        ("+92 300 (0)000101", "+923000000101"),  # a bracketed 0 inside the number is a digit
+        ("(+92) (0)300 0000101", "+923000000101"),
+        ("(0092) (0)300 0000101", "+923000000101"),
+        ("0092 (0)300 0000101", "+923000000101"),
+    ],
+)
+def test_audit_trunk_marker_is_dropped_only_after_a_country_code(raw: str, e164: str) -> None:
+    """`(0)` is a trunk marker only straight after `+cc`/`00cc`; anywhere else its 0 is part of the number."""
+    assert addresses.canonical(raw) == e164
+
+
 def test_audit_elig_08_karachi_day_ahead_of_utc_caps_and_hours() -> None:
     """19:00-23:59 UTC is already the next Asia/Karachi day: caps roll to the next *Karachi* day's opening."""
     friday_night = datetime(2026, 10, 23, 19, 30, tzinfo=UTC)  # Saturday 00:30 Asia/Karachi

@@ -10,7 +10,7 @@ All mutations need a session, CSRF and an `idempotency_key`. Replays return 200 
 
 | Route | Roles | Behaviour |
 |---|---|---|
-| `POST /api/v1/accounts/{aid}/contacts` | owner, operator | `{address, role, idempotency_key}`. Stores only a keyed digest and a masked hint. The number is canonicalised first: spaces, dashes, dots, brackets and a `(0)` trunk marker are ignored, and `03xx…`, `+92 03xx…` and `0092 03xx…` all become `+923xx…`. 422 `INVALID_ADDRESS`; 409 if the number is already a contact in the organization (under any listed key); 503 if no contact key is configured. A number already suppressed under an older key is suppressed for the new contact too |
+| `POST /api/v1/accounts/{aid}/contacts` | owner, operator | `{address, role, idempotency_key}`. Stores only a keyed digest and a masked hint. The number is canonicalised first: spaces, dashes, dots, brackets and a `(0)` trunk marker straight after the country code are ignored (a `(0)` with no country code before it is a local trunk 0), and `03xx…`, `+92 03xx…` and `0092 03xx…` all become `+923xx…`. 422 `INVALID_ADDRESS`; 409 if the number is already a contact in the organization (under any listed key); 503 if no contact key is configured. A number already suppressed under an older key is suppressed for the new contact too |
 | `GET /api/v1/accounts/{aid}/contacts`, `GET /api/v1/contacts/{id}` | any | Masked view. Observers see each permission's `id, purpose, channel, status, version, expires_at` only |
 | `GET /api/v1/contacts/{id}/permissions` | any | `{items, suppressed}` (same masking) |
 | `POST /api/v1/contacts/{id}/permissions` | owner, operator | Records **pending** evidence (below). 422 `EVIDENCE_REJECTED: <problems>`. Supersedes the open row for the same purpose |

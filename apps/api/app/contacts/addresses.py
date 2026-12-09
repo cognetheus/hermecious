@@ -20,7 +20,8 @@ _KEY_ID = re.compile(r"[a-z0-9_-]{1,16}")
 _E164 = re.compile(r"\+[1-9][0-9]{7,14}")
 _PK_LOCAL = re.compile(r"0(3[0-9]{9})")
 # A trunk 0 written after the country code (`+92 (0)300…`, `+92 0300…`, `0092 0300…`) is not part of the number.
-_TRUNK_MARK = re.compile(r"\(\s*0\s*\)")
+# `(0)` is only a trunk marker straight after a country code; elsewhere (`(0)300…`) its 0 is a digit like any other.
+_TRUNK_MARK = re.compile(r"^\(?(?:\+|00)([1-9][0-9]{0,2})\)?\(0\)")
 _PK_TRUNK = re.compile(r"\+920(3[0-9]{9})")
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -57,10 +58,12 @@ def parse_keyring(raw: str) -> Keyring:
 def canonical(raw: str) -> str:
     """Strict E.164. Spaces, dashes, dots and brackets are ignored; Pakistani `03xx…` becomes `+923xx…`.
 
-    A `(0)` trunk marker is dropped, and so is a trunk 0 between +92 and a mobile prefix, so every written form of
-    one number has one digest (an opt-out or duplicate check must never miss a differently formatted copy).
+    A `(0)` trunk marker right after the country code is dropped, and so is a trunk 0 between +92 and a mobile
+    prefix, so every written form of one number has one digest (an opt-out or duplicate check must never miss a
+    differently formatted copy). A `(0)` with no country code before it is a local trunk 0 and is kept as a digit.
     """
-    compact = re.sub(r"[\s\-.()]", "", _TRUNK_MARK.sub("", raw.translate(_DIGITS)))
+    compact = re.sub(r"[\s\-.]", "", raw.translate(_DIGITS))
+    compact = re.sub(r"[()]", "", _TRUNK_MARK.sub(r"+\1", compact))
     if compact.startswith("00"):
         compact = "+" + compact[2:]
     if local := _PK_LOCAL.fullmatch(compact):
