@@ -30,7 +30,7 @@ from app.autoreply.models import AutoReplyControl, AutoReplyOutcome, ReplyApprov
 from app.contacts.models import Contact, ContactPermission, SuppressionEntry
 from app.conversations import fence
 from app.conversations.models import ConversationOwner, DispatchAttempt
-from app.core.errors import Forbidden
+from app.core.errors import Conflict, Forbidden
 from app.core.settings import Settings, load_settings
 from app.intent import classifier
 from app.intent.models import IntentObservationRow, IntentReview
@@ -481,6 +481,20 @@ def test_auto_01_a_worker_restarted_with_the_flag_off_records_disabled(world: Wo
     assert (outcome.outcome, outcome.codes) == ("disabled", ["auto_replies_off"])
     assert auto_jobs(app) == [(f"auto_reply.{world.proposal}.approval-1", "succeeded")]
     assert world.attempts() == []
+
+
+def test_auto_01_an_enabled_control_left_behind_enqueues_nothing_once_the_flag_is_off(
+    world: World, app: FastAPI
+) -> None:
+    """A `policy_low_risk` control enabled while the flag was on outlives a restart with the flag off: new drafts
+    must not enqueue `conversation.auto_reply` (plan §14: `on_proposed` ignoring the flag survived without this)."""
+    w = world
+    w.enable(threshold="policy_low_risk")
+    w.to_agent()
+    configure(app, inbound_content_secrets=CONTENT_KEY, reply_proposals="fixtures", auto_replies="off")
+    w.propose()
+    assert w.current()["proposal"]["status"] == "proposed"  # an eligible-looking draft, not an abstention
+    assert auto_jobs(app) == []
 
 
 # --- AUTO-02 -------------------------------------------------------------------------------------------------------
@@ -1039,6 +1053,13 @@ def test_auto_08_takeover_races(world: World, app: FastAPI, monkeypatch: pytest.
     assert w.run_job(fake)["outcome"] == "accepted" and len(fake.calls) == 1
     dead_end = w.approve()  # once any attempt exists, the draft is done (documented dead end)
     assert dead_end.status_code == 409 and dead_end.json()["error"]["message"] == "draft_already_attempted"
+    # A takeover and another re-release after the dispatch (a new generation): re-running the job never makes a
+    # second attempt for this draft, whatever the generation (plan §14: a generation-scoped attempt key).
+    assert w.command("takeover", "operator_takeover").status_code == 200
+    assert w.command("release_to_agent", "agent_release_approved").status_code == 200
+    rerun = w.run_job(fake)
+    assert rerun["outcome"] == "skipped" and rerun["codes"] == ["draft_already_attempted"]
+    assert len(w.attempts()) == 1 and len(fake.calls) == 1
 
 
 def test_auto_08_takeover_after_enqueue_cancels_the_attempt(
@@ -1508,3 +1529,21 @@ def test_auto_13_stranded_submitting_is_terminal(world: World, app: FastAPI, mon
     assert shown[str(attempt.id)]["state"] == "submitting"  # visible: a live state blocks the draft for good
     refused = w.approve()
     assert refused.status_code == 409 and refused.json()["error"]["message"] == "draft_already_attempted"
+
+
+def test_auto_13_a_lost_submit_claim_is_terminal_and_never_raised(
+    world: World, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If another runner wins the submit claim, the job records `conflict` and returns; it never re-raises (which
+    would only dead-letter the job) and never calls the transport (plan §14: re-raising `Conflict` survived)."""
+    w = world
+    approved_world(w)
+
+    def lost(*args: Any, **kwargs: Any) -> str:
+        raise Conflict("only an attempt that passed the final check can be submitted, and only once")
+
+    monkeypatch.setattr(fence, "submit", lost)
+    fake = FakeTransport()
+    result = w.run_job(fake)
+    assert result["outcome"] == "conflict" and result["codes"] == ["submit_claim_lost"] and fake.calls == []
+    assert [(o.outcome, o.codes) for o in w.outcomes()] == [("conflict", ["submit_claim_lost"])]

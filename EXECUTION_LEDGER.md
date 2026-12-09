@@ -37,8 +37,8 @@ The authoritative record of subphase progress. Statuses: `not-started`, `in-prog
 | P6.2 | Approved-offer knowledge and grounded reply proposals | verified (synthetic; real-inbound use blocked on the P6.1 gate) |
 | P6.3 | Conversation ownership, human takeover and handoff | verified (ADR-033 Proposed) |
 | P6.4 | Multilingual conversation simulator and evaluation | blocked (BLOCKED_QUALITY, P6.1-owned: SIM-04, SIM-05, SIM-ALL) |
-| P6.5 | Eligible auto-replies behind an approval threshold and a kill switch (simulation only) | in-progress (mechanism implemented, disabled by default; ceiling "verified on fakes"; targeted suites pass; `check.sh` and e2e not-run; stopped for owner review, ADR-035 Proposed) |
-| P6.6 to P12.4 | See blueprint §4 and `docs/phases/` | not-started |
+| P6.5 | Eligible auto-replies behind an approval threshold and a kill switch (simulation only) | verified on fakes (AUTO-01..14; disabled by default; simulation transport only; real use blocked on the P6.1 gate and P5.5 NO_GO; ADR-035 Proposed) |
+| P7.1 to P12.4 | See blueprint §4 and `docs/phases/` | not-started |
 
 ## P0.1 — Repository foundation (2026-10-23)
 
@@ -3566,7 +3566,17 @@ ADR-035 and plan §18.6 were corrected: a regenerated draft (changed inputs) is 
 | `bash scripts/test-integration.sh` with `test_auto_replies.py test_conversations.py test_replies.py test_inbox.py test_migrations.py test_conversation_simulator.py` | **106 passed**, exit 0 |
 | Review-fix mutants (code mutated, the named tests run, originals restored and compared byte-for-byte): SS-01 draft-only guard and no `status()` sibling check; CC-01 old fallback; CC-02 unconditional `already_approved`; F1 cap lock removed; CONF-04 transport built before the flag check; and SS-01 job pre-check alone | all 6 killed (5 failed together in one run, each at its own assertion; the sixth alone) |
 | `cd apps/web && npm run typecheck`, `npm run lint`, `npx vitest run` | pass; lint 0 warnings; 12 files / 50 tests passed |
-| **Not run** | `bash scripts/check.sh` (full integration suite and e2e); `bash scripts/test-e2e.sh` (the flag is off in the e2e world, so `ownership.spec.ts` "AUTO REPLIES DISABLED" should hold, but this is unverified); the full plan §14 mutation table; the Alembic round-trip beyond `test_migrations.py` |
+
+### Full gate, mutation table and follow-up commits (2026-12-09)
+
+| Command | Outcome |
+|---|---|
+| `bash scripts/check.sh` on `2025eea` | **All checks passed**: verify-setup, shellcheck 0.9.0, ruff, mypy, unit + contract **1001**, web 12 files / 50 tests, web build, integration **714**, e2e **42 + 14** (`ownership.spec.ts` "AUTO REPLIES DISABLED" holds: the e2e world leaves the flag off) |
+| Plan §14 mutation table, unit side (isolated worktree, each mutant restored with `git checkout`) | **21/21 killed**: the 17 `low_risk` checks one at a time (`test_each_check_fails_alone[*]`), the `SimulationTransport` guard, `max_attempts=3`, `production` added to the job's environments (`test_jobspec_pin`), and an `app.simulations` import in `autoreply/transport.py` (`test_static_no_provider_path`) |
+| Plan §14 mutation table, integration side (`test_auto_replies.py`, 46 tests per mutant) | **11/13 killed** on the first pass: flag-off `approved()`, no fixtures re-check, no `fixture_only`, no control lock, control read before the lock, no `control_changed`, no generation binding, no four-eyes, no `binding_mismatch`, generation-scoped attempt key without the pre-check (12 failures), cap check outside the cap lock (killed 2/2). **Survived:** `on_proposed` ignoring the flag (a real test gap) and re-raising `Conflict` from `submit` (unreachable through the fence; worth a direct test) |
+| Follow-up `5bb0051` | `status()` fails closed with `inbound_missing` when the drafted message cannot be read; new test; the mutant (guard removed) fails it |
+| Follow-up tests (this commit) | `test_auto_01_an_enabled_control_left_behind_enqueues_nothing_once_the_flag_is_off`, `test_auto_13_a_lost_submit_claim_is_terminal_and_never_raised`, and AUTO-08(c) extended (takeover and re-release **after** a dispatch: re-running the job makes no second attempt). Both survivors re-run against them: **killed** (2 failed, restored, tree clean) |
+| `bash scripts/test-integration.sh tests/integration/test_auto_replies.py` | **49 passed** |
 
 ### Owner decisions (open; not self-approved; shipped default in italics) — see ADR-035
 
@@ -3603,4 +3613,4 @@ ADR-035 and plan §18.6 were corrected: a regenerated draft (changed inputs) is 
 
 Disable the control (`POST /auto-replies`, immediate); or `HERMECIOUS_AUTO_REPLIES=off` and restart; or revert the P6.5 commit (queued `conversation.auto_reply` jobs become unregistered and die as `invalid_payload`), then `alembic downgrade 0033` (export the three tables first on data-bearing databases) and restore `HEAD = "0033"`.
 
-**P6.5 status:** in-progress, stopped for owner review. Not verified: `check.sh` and e2e were not run in this pass, and ADR-035 is Proposed. `HERMECIOUS_LIVE_OUTBOUND_ENABLED` stays false; no real transport, Meta call or egress was added. **Dev stack:** a development database needs `alembic upgrade head` to reach 0034. **Next:** owner review of P6.5 and ADR-035, then run `bash scripts/check.sh` (including e2e) before P6.6.
+**P6.5 status:** VERIFIED ON FAKES (AUTO-01..14 executed and passing; `check.sh` green; mutation table killed after the two follow-up tests). The mechanism is disabled by default (`HERMECIOUS_AUTO_REPLIES=off`, no control row), runs only with the zero-egress simulation transport in development and test, and cannot reach `allow` in any real deployment. Real auto-replies stay **blocked** on the P6.1 intent gate (INTENT-07/08 for the exact classifier version), P5.5 NO_GO, a real transport ADR and the owner decisions above. ADR-035 is Proposed. `HERMECIOUS_LIVE_OUTBOUND_ENABLED` stays false; no real transport, Meta call or egress was added. **Dev stack:** `alembic upgrade head` to reach 0034. **Next:** stop for owner review of P6.5 and ADR-035. P6 is complete as far as an agent can take it; the next subphase in the blueprint is P7.1.
