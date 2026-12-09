@@ -43,16 +43,30 @@ export E2E_RUN_ID
 E2E_PASSWORD=$(openssl rand -hex 16)
 export E2E_PASSWORD
 export E2E_BASE_URL="http://localhost:$web_port"
-compose() { docker compose --env-file "$work/e2e.env" -p "$project" "$@"; }
+compose() { docker compose --env-file "$work/e2e.env" -p "$project" -f "$root/compose.yaml" -f "$work/network.yaml" "$@"; }
 
 # shellcheck disable=SC2317,SC2329  # invoked via the EXIT trap below (0.9 reports SC2317, 0.10+ SC2329)
 cleanup() {
   compose down -v --remove-orphans >/dev/null 2>&1
+  docker network rm "$net" >/dev/null 2>&1
   # Drop the images this run built (named "<project>-<service>"), so disposable runs do not pile up.
   docker images -q --filter "reference=${project}-*" | xargs docker rmi -f >/dev/null 2>&1
   rm -rf "$work"
 }
+net="${project}_net"
 trap cleanup EXIT
+
+# Docker's default address pools hold about 31 networks, and a busy developer machine can
+# exhaust them ("all predefined address pools have been fully subnetted"). Each disposable
+# stack therefore creates its own network on an explicit private /24 in 10.231.0.0/16,
+# retrying on overlap, and Compose attaches to it as an external default network.
+net="${project}_net"
+for _ in $(seq 1 30); do
+  docker network create --label "hermecious.disposable=$project" \
+    --subnet "10.231.$((RANDOM % 256)).0/24" "$net" >/dev/null 2>&1 && break
+done
+docker network inspect "$net" >/dev/null 2>&1 || { echo "ERROR could not create a network for $project"; exit 2; }
+printf 'networks:\n  default:\n    name: %s\n    external: true\n' "$net" >"$work/network.yaml"
 
 wait_http() { # wait_http <url> <seconds>
   local deadline=$((SECONDS + $2))

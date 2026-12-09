@@ -300,6 +300,18 @@ def resolve(job_type: str, version: int, environment: str) -> JobSpec:
     return spec
 
 
+def _is_canonical_uuid(value: str) -> bool:
+    """A canonical UUID is an identifier, never contact data.
+
+    Without this, the phone scrubber matches a UUID whose last group happens to be
+    digits starting "03" (e.g. ``...-03320216863b``) and a valid account id is refused.
+    """
+    try:
+        return str(uuid.UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
 def _check_sensitive(value: Any, key: str | None = None) -> None:
     if key is not None and key.lower() in _SECRET_KEYS:
         raise PayloadRejected("payload must not contain credential fields")
@@ -309,7 +321,7 @@ def _check_sensitive(value: Any, key: str | None = None) -> None:
     elif isinstance(value, list):
         for v in value:
             _check_sensitive(v)
-    elif isinstance(value, str) and scrub_text(value, limit=MAX_PAYLOAD_BYTES) != value:
+    elif isinstance(value, str) and not _is_canonical_uuid(value) and scrub_text(value, MAX_PAYLOAD_BYTES) != value:
         # Anything the log scrubber would redact (credentials, emails, phones) is refused outright.
         raise PayloadRejected("payload must not contain credentials or contact data")
 
