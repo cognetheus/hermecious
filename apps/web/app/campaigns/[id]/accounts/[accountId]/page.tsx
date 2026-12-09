@@ -37,8 +37,9 @@ export default async function DraftStudio({ params }: { params: Promise<{ id: st
         {DRAFT_NOTICE}
       </p>
       <p>
-        Drafts repeat only cited, current facts and the published offer&apos;s approved claims. Channel permission is not
-        checked, and nothing on this page sends, approves, queues or schedules a message.
+        Drafts repeat only cited, current facts and the published offer&apos;s approved claims. Nothing on this page sends,
+        queues or schedules a message. &ldquo;Approve content only&rdquo; is a simulation-only content approval: it
+        checks channel eligibility for the chosen contact, and it is not consent and not approval for sending.
       </p>
       {canEdit ? <GenerateDraft campaignId={id} accountId={accountId} /> : null}
       {latest ? (

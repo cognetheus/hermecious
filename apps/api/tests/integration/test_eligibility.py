@@ -672,3 +672,46 @@ def test_audit_a_renamed_real_account_never_gets_fixture_trust(
     assert review(owner[0], owner[1], contact, permission).status_code == 201
     blocked = evaluate(client, operator, contact, template_ref=TEMPLATE)
     assert "fixture_requires_synthetic_account_outside_production" in codes(blocked)
+
+
+# --- Audit follow-ups (G12) --------------------------------------------------------------------------------------
+
+
+def test_audit_a_real_account_never_gets_a_fixture_service_window(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:
+    """ADR-022 §4: the fixture trust gate applies to inbound context too, not only to templates."""
+    real = plain_account(app, org, "Real Lahore School")
+    contact = add_contact(client, operator, real, NUMBER).json()["id"]  # the fixture's own number
+    reply = evaluate(client, operator, contact, purpose="service_reply", inbound_ref="fx_inbound_hello_v1")
+    assert (reply["decision"], codes(reply)) == ("deny", ["fixture_requires_synthetic_account_outside_production"])
+
+
+def test_audit_production_never_gets_a_fixture_service_window(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:
+    _campaign, account, _offer = approved(app, client, org, operator)
+    contact = add_contact(client, operator, account).json()["id"]
+    reply = {"purpose": "service_reply", "inbound_ref": "fx_inbound_hello_v1"}
+    assert evaluate(client, operator, contact, **reply)["decision"] == "allow_for_simulation"  # synthetic, test env
+    settings = app.state.settings
+    app.state.settings = settings.model_copy(update={"environment": "production"})
+    try:
+        production = evaluate(client, operator, contact, **reply)
+    finally:
+        app.state.settings = settings
+    assert (production["decision"], codes(production)) == (
+        "deny",
+        ["fixture_requires_synthetic_account_outside_production"],
+    )
+
+
+@pytest.mark.parametrize("written", ["+92 (0)300 0000188", "+92-0300-0000188", "0092 0300 0000188"])
+def test_audit_trunk_zero_form_of_an_existing_contact_is_a_duplicate(
+    app: FastAPI, client: TestClient, org: Org, operator: str, written: str
+) -> None:
+    _campaign, account, _offer = approved(app, client, org, operator)
+    first = add_contact(client, operator, account, "0300 0000188")
+    assert first.status_code == 201, first.text
+    again = add_contact(client, operator, account, written)
+    assert again.status_code == 409, again.text  # one number, one identity, one suppression

@@ -163,3 +163,27 @@ def test_downgrade_of_populated_core_domain_preserves_identity(scratch_database_
     with psycopg.connect(plain(scratch_database_url)) as conn:
         assert conn.execute("SELECT count(*) FROM accounts").fetchone() == (0,)
         assert conn.execute("SELECT count(*) FROM users").fetchone() == (1,)
+
+
+def test_downgrade_past_0016_refuses_while_a_suppression_exists(scratch_database_url: URL) -> None:
+    """P4.3 / ADR-022: an opt-out is never silently lost; dropping suppression_entries is refused."""
+    assert alembic("upgrade", "head", database_url=scratch_database_url).returncode == 0
+    with psycopg.connect(plain(scratch_database_url), autocommit=True) as conn:
+        row = conn.execute(
+            "WITH o AS (INSERT INTO organizations (id, name, status, created_at)"
+            "           VALUES (gen_random_uuid(), 'Synthetic Org', 'active', now()) RETURNING id),"
+            " u AS (INSERT INTO users (id, organization_id, email_canonical, password_hash, role,"
+            "       created_at, updated_at)"
+            "       SELECT gen_random_uuid(), o.id, 'owner@synthetic.example', 'x', 'owner', now(), now() FROM o"
+            "       RETURNING id, organization_id)"
+            " INSERT INTO suppression_entries (id, organization_id, channel, key_id, address_digest, address_hint,"
+            "  reason, contact_id, created_by, created_at)"
+            " SELECT gen_random_uuid(), u.organization_id, 'whatsapp', 'test', repeat('a', 64), '+92 ••••••• 101',"
+            "  'opt_out', NULL, u.id, now() FROM u RETURNING id"
+        ).fetchone()
+    assert row is not None
+    down = alembic("downgrade", "0015", database_url=scratch_database_url)
+    assert down.returncode != 0
+    assert "refusing to drop suppression_entries" in down.stderr
+    with psycopg.connect(plain(scratch_database_url)) as conn:
+        assert conn.execute("SELECT count(*) FROM suppression_entries WHERE id = %s", (row[0],)).fetchone() == (1,)

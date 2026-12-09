@@ -115,6 +115,10 @@ def receive(db: Session, *, settings: Settings, now: datetime, raw: bytes, reque
                 "sender_digest": addresses.digest(key, item.sender_e164),
                 "sender_hint": addresses.mask(item.sender_e164),
             }
+            if len(keys.keys) > 1:  # digests only (never the number): an opt-out must reach rows under an older key
+                normalized["sender_older_digests"] = {
+                    k: addresses.digest(secret, item.sender_e164) for k, secret in keys.keys[1:]
+                }
         if item.text_body and sealing is not None and item.provider_message_id and not item.quarantine:
             associated = content.aad(str(connection.id), item.provider_message_id)
             normalized["sealed_text"] = content.seal(sealing, associated, content.clean(item.text_body))
@@ -275,26 +279,48 @@ def _inbound(
             )
         )  # fmt: skip
     if n.get("stop_signal"):  # authenticated opt-out: suppress the number (P4.3); never reopened automatically
-        suppressed = db.scalar(
-            insert(SuppressionEntry)
-            .values(
-                id=uuid.uuid4(), organization_id=org, channel="whatsapp", key_id=n["sender_key_id"],
-                address_digest=n["sender_digest"], address_hint=n["sender_hint"], reason="opt_out",
-                contact_id=contact.id if contact else None, created_by=connection.created_by, created_at=now,
-            )
-            .on_conflict_do_nothing(constraint="uq_suppression_address")
-            .returning(SuppressionEntry.id)
-        )  # fmt: skip
-        if suppressed is not None:
-            accountable = Actor(user_id=connection.created_by, organization_id=org, role=Role.OWNER,
-                                session_id=uuid.uuid4(), verifier="")  # fmt: skip
-            management._audit(
-                db, accountable, FixedClock(now), "contact.suppressed",
-                contact.id if contact else connection.id,
-                {"reason": "opt_out", "source": "whatsapp_inbound_stop",
-                 "provider_message_id": item.provider_message_id},
-                target_type="contact" if contact else "provider_connection",
+        targets = [(n["sender_key_id"], n["sender_digest"])]
+        older = n.get("sender_older_digests") or {}
+        if contact is None and older:  # a contact stored under an older key (ADR-022 rotation) is the same person
+            contact = db.scalar(
+                select(Contact).where(
+                    Contact.organization_id == org, Contact.channel == "whatsapp",
+                    func.concat(Contact.key_id, ":", Contact.address_digest).in_(
+                        [f"{k}:{d}" for k, d in older.items()]
+                    ),
+                )
             )  # fmt: skip
+            if contact is not None:
+                targets.append((contact.key_id, contact.address_digest))
+        for key_id, digest in targets:
+            _suppress(db, item, connection, now, contact, key_id, digest, n["sender_hint"])
+
+
+def _suppress(
+    db: Session, item: ProviderEventItem, connection: ProviderConnection, now: datetime, contact: Contact | None,
+    key_id: str, digest: str, hint: str,
+) -> None:  # fmt: skip
+    org = item.organization_id
+    suppressed = db.scalar(
+        insert(SuppressionEntry)
+        .values(
+            id=uuid.uuid4(), organization_id=org, channel="whatsapp", key_id=key_id, address_digest=digest,
+            address_hint=hint, reason="opt_out", contact_id=contact.id if contact else None,
+            created_by=connection.created_by, created_at=now,
+        )
+        .on_conflict_do_nothing(constraint="uq_suppression_address")
+        .returning(SuppressionEntry.id)
+    )  # fmt: skip
+    if suppressed is not None:
+        accountable = Actor(user_id=connection.created_by, organization_id=org, role=Role.OWNER,
+                            session_id=uuid.uuid4(), verifier="")  # fmt: skip
+        management._audit(
+            db, accountable, FixedClock(now), "contact.suppressed",
+            contact.id if contact else connection.id,
+            {"reason": "opt_out", "source": "whatsapp_inbound_stop", "key_id": key_id,
+             "provider_message_id": item.provider_message_id},
+            target_type="contact" if contact else "provider_connection",
+        )  # fmt: skip
 
 
 def handle(db: Session, ctx: job_registry.JobContext, payload: Any, settings: Settings) -> dict[str, Any]:

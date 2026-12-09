@@ -359,29 +359,37 @@ def _execute(
     pool = [accounts[a] for a in ids if a in accounts]
     transport = FakeWhatsAppTransport(run.scenario)
     now = _evaluation_time(run)
-    done = {
-        r.account_id: r
-        for r in db.scalars(
-            select(SimulationItem).where(SimulationItem.organization_id == org, SimulationItem.run_id == run_id)
+    recorded = list(
+        db.execute(
+            select(SimulationItem.account_id, SimulationItem.bucket).where(
+                SimulationItem.organization_id == org, SimulationItem.run_id == run_id
+            )
         )
-    }
+    )
+    done = {account_id for account_id, _ in recorded}
+    accepted_so_far = sum(1 for _, bucket in recorded if bucket == "accepted")
     opt_outs = OptOuts(run.scenario)
-    for seq, account in enumerate(pool, start=1):
-        if account.id in done:
+    for seq, account_id in enumerate([a.id for a in pool], start=1):
+        if account_id in done:
             continue  # recorded by an earlier attempt: one logical result per account
         if db.scalar(select(SimulationRun.requested_cancel_at).where(SimulationRun.id == run_id)) is not None:
             break
+        # Sessions do not expire on commit, so the campaign and accounts loaded above would otherwise be re-used
+        # as they were: a pause, cancel or archive committed mid-run must reach the remaining items.
+        db.expire_all()
+        campaign = campaign_service._campaign(db, org, run.campaign_id)
+        account = accounts[account_id]
         if run.scenario == "worker_restart_mock" and ctx.attempt == 1 and seq > (len(pool) + 1) // 2:
             raise SimulatedWorkerCrash("worker_restart_mock")
         job_registry.keep_alive(ctx)  # renew the lease before each item
         if MONOTONIC() - started > RUN_SECONDS:
             raise job_registry.TransientJobError("time_budget")  # the next attempt resumes after durable items
-        accepted_so_far = sum(1 for r in done.values() if r.bucket == "accepted")
         settings = load_settings()
         item = _item(db, run, campaign, account, seq, now, settings, transport, accepted_so_far, opt_outs)
         db.add(item)
         db.commit()  # per-item progress is durable
-        done[account.id] = item
+        done.add(account_id)
+        accepted_so_far += item.bucket == "accepted"
     run = _lock(db, org, run_id)
     assert run is not None  # noqa: S101
     if run.status != "running":

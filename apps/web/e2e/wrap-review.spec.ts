@@ -4,7 +4,9 @@ import { login, RUN } from "./helpers";
 
 // APPROVAL-10 (P4.4): generate -> refused injected edit -> grounded edit (new revision) -> eligibility-gated
 // "Approve content only" (simulation only) -> pause stales it -> restart. Runs after wrap-eligibility.spec.ts,
-// whose contact (+92 ••••••• 101) is suppressed. Nothing is queued or sent.
+// whose contact (+92 ••••••• 101) is suppressed. Nothing is queued or sent: the browser reaches no Meta host and
+// requests no send/queue/dispatch/outbox route. The API-level "no jobs, no outbox events" count for a content
+// approval is asserted in apps/api/tests/integration/test_approvals.py (APPROVAL-01).
 
 test.describe.configure({ mode: "serial" });
 
@@ -21,11 +23,24 @@ async function openStudio(page: Page) {
   await expect(page.getByRole("heading", { level: 1, name: "Draft Studio" })).toBeVisible();
 }
 
+// No Meta host is ever reached, and no page asks for a send, queue, dispatch or outbox route.
+async function guardEgress(page: Page, egress: string[]) {
+  await page.route(/graph\.facebook\.com|facebook\.com|whatsapp\.(com|net)/, (route) => {
+    egress.push(route.request().url());
+    return route.abort();
+  });
+  page.on("request", (request) => {
+    if (/\/(?:[a-z-]*sends?|queue|dispatch|outbox)(?:\/|$)/i.test(new URL(request.url()).pathname)) egress.push(request.url());
+  });
+}
+
 function karachiYesterday(): string {
   return new Date(Date.now() - 86_400_000 + 5 * 3_600_000).toISOString().slice(0, 16);
 }
 
 test("APPROVAL-10 edit, eligibility-gated content approval and invalidation; simulation only", async ({ page, browser }) => {
+  const egress: string[] = [];
+  await guardEgress(page, egress);
   await login(page, "operator");
   await page.goto("/campaigns");
   const form = page.getByRole("form", { name: "New campaign" });
@@ -55,6 +70,7 @@ test("APPROVAL-10 edit, eligibility-gated content approval and invalidation; sim
   await evidence.getByRole("button", { name: "Record evidence" }).click();
   await expect(contact.getByRole("cell", { name: "pending (v1)" })).toBeVisible();
   const ownerPage = await browser.newPage();
+  await guardEgress(ownerPage, egress);
   await login(ownerPage, "owner");
   await ownerPage.goto(page.url());
   const ownerContact = ownerPage.getByRole("article", { name: `Contact ${FRESH}` });
@@ -98,6 +114,7 @@ test("APPROVAL-10 edit, eligibility-gated content approval and invalidation; sim
   await expect(page.getByRole("status").filter({ hasText: "Status: paused" })).toBeVisible();
   await page.getByRole("list", { name: "Campaign decisions" }).getByRole("link", { name: "Draft Studio" }).click();
   await expect(approval.getByText(/Approval stale — no longer valid: .*campaign_paused/)).toBeVisible();
+  expect(egress).toEqual([]);
 });
 
 test("APPROVAL-10 observer reads approval status without controls", async ({ page }) => {

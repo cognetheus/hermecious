@@ -256,7 +256,7 @@ def test_sim_04_unapproved_stale_content_paused_campaign_and_changed_offer_block
 
 def test_sim_05_quiet_hours_weekend_and_local_day_caps(world: World, clock: FixedClock) -> None:
     second, _contact, _ = world.second()
-    quiet = of(world.execute("quiet_hours"), world.first[0])  # 19:00 Friday Asia/Karachi
+    quiet = of(world.execute("quiet_hours"), world.first[0])  # Friday 18:00 Asia/Karachi (closing time, WORK_END)
     assert (quiet["bucket"], quiet["reasons"]) == ("deferred", ["outside_business_hours"])
     assert quiet["next_window_at"] == "2026-10-24T04:00:00+00:00"  # Saturday 09:00 Asia/Karachi
     capped = world.execute("quota")
@@ -582,3 +582,89 @@ def test_audit_scenarios_are_refused_for_readiness_runs(client: TestClient, worl
     assert refused.status_code == 400
     plain = client.post(url, json={"idempotency_key": key()}, headers=mutation_headers(world.operator))
     assert plain.status_code == 201 and plain.json()["mode"] == "readiness"
+
+
+# --- Audit follow-ups (G12) --------------------------------------------------------------------------------------
+
+
+def change_mid_run(app: FastAPI, org: Org, campaign_id: str, account: uuid.UUID, change: str) -> None:
+    """A committed state change by another session, as an operator would make it while a run is in flight."""
+    from app.accounts import management  # noqa: PLC0415
+    from app.accounts.models import Account  # noqa: PLC0415
+    from app.campaigns import service as campaign_service  # noqa: PLC0415
+    from app.campaigns.models import Campaign  # noqa: PLC0415
+
+    with db(app) as session:
+        if change in ("pause", "cancel"):
+            campaign = session.get(Campaign, uuid.UUID(campaign_id))
+            assert campaign is not None
+            campaign_service.transition(
+                session, actor=org.actor, clock=app.state.clock, environment="test", campaign_id=campaign.id,
+                action=change, expected_revision=campaign.revision,
+            )  # fmt: skip
+        elif change == "archive_account":
+            row = session.get(Account, account)
+            assert row is not None
+            management.archive(
+                session, actor=org.actor, clock=app.state.clock, account_id=account, expected_version=row.version
+            )
+        else:
+            campaign_service.exclude(
+                session, actor=org.actor, clock=app.state.clock, campaign_id=uuid.UUID(campaign_id),
+                account_id=account, reason="Owner asked us not to pursue", idempotency_key=key(),
+            )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("pause", "campaign_paused"),
+        ("cancel", "campaign_cancelled"),
+        ("archive_account", "account_archived"),
+        ("exclude_member", "excluded"),
+    ],
+)
+def test_audit_state_changed_mid_run_denies_the_remaining_items(
+    app: FastAPI, world: World, monkeypatch: pytest.MonkeyPatch, change: str, reason: str
+) -> None:
+    """SIM-04 / ADR-024 §2: a pause, cancel, archive or exclusion committed after item 1 reaches item 2."""
+    second, _contact, _ = world.second()
+    real_item = sim_service._item
+    calls: list[uuid.UUID] = []
+
+    def item_then_change(db_: Any, run: Any, campaign: Any, account: Any, *rest: Any) -> Any:
+        result = real_item(db_, run, campaign, account, *rest)
+        calls.append(account.id)
+        if len(calls) == 1:
+            remaining = ({world.first[0], second} - {account.id}).pop()
+            change_mid_run(app, world.org, world.campaign["id"], remaining, change)
+        return result
+
+    monkeypatch.setattr(sim_service, "_item", item_then_change)
+    run = world.execute()
+    assert run["status"] == "completed" and len(calls) == 2
+    first, remaining = of(run, calls[0]), of(run, calls[1])
+    assert (first["bucket"], first["lifecycle"]) == ("accepted", "sim_delivered")  # before the change
+    assert remaining["bucket"] == "denied" and reason in remaining["reasons"], remaining
+    assert remaining["sim_receipt_id"] is None and remaining["lifecycle"] == "not_attempted"
+    assert run["real_messages_sent"] == 0
+
+
+def test_audit_sim_05_utc_evening_is_already_the_next_karachi_day(world: World, clock: FixedClock) -> None:
+    """SIM-05: 19:00-23:59 UTC is the next Asia/Karachi day; hours follow the Karachi date and weekday."""
+    second, _contact, _ = world.second()
+    clock.advance(timedelta(hours=12, minutes=30))  # 2026-10-23T19:30Z = Saturday 00:30 Asia/Karachi
+    world.relogin()
+    for scenario in ("all_allow", "quiet_hours", "quota"):  # quiet_hours: already closed, so the request time
+        run = world.execute(scenario)
+        items = [of(run, a) for a in (world.first[0], second)]
+        assert {(i["bucket"], tuple(i["reasons"]), i["next_window_at"]) for i in items} == {
+            ("deferred", ("outside_business_hours",), "2026-10-24T04:00:00+00:00")  # Saturday 09:00, same Karachi day
+        }, scenario
+        assert run["real_messages_sent"] == 0
+    clock.advance(timedelta(days=1))  # 2026-10-24T19:30Z = Sunday 00:30 Asia/Karachi (closed all day)
+    world.relogin()
+    sunday = world.execute()
+    assert {of(sunday, a)["next_window_at"] for a in (world.first[0], second)} == {
+        "2026-10-26T04:00:00+00:00"
+    }  # Monday 09:00

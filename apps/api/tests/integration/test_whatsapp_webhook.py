@@ -548,3 +548,37 @@ def test_wahook_fixture_files_parse_as_specified(app: FastAPI, client: TestClien
         "read", "failed_after_delivered",
     )  # fmt: skip
     assert "webhook_unmapped" in quarantined  # the wrong-WABA delivery stored no tenant data
+
+
+# --- Audit follow-ups (G12) ----------------------------------------------------------------------------------------
+
+
+def test_audit_an_opt_out_survives_a_contact_key_rotation(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:
+    """ADR-022 rotation: an opt-out stored under one key must suppress the same number under any listed key."""
+    contact = known_contact(app, client, org, operator)  # stored under the original key
+    post(client, envelope(change(messages=(message("wamid.SYN0000000300", sender=STRANGER, text="STOP"),))))
+    drain(app)  # a stranger opts out before the rotation: suppressed under the original key, no contact
+    secrets = app.state.settings.contact_hmac_secrets
+    assert secrets is not None
+    original = secrets.get_secret_value()
+    app.state.settings = app.state.settings.model_copy(
+        update={"contact_hmac_secrets": SecretStr("rot2:" + "r" * 40 + "," + original)}
+    )
+    # 1. The known contact (old key) sends STOP after the rotation: the contact itself is suppressed.
+    post(client, envelope(change(messages=(message("wamid.SYN0000000301", text="STOP", minutes_ago=1),))))
+    drain(app)
+    stopped = evaluate(client, operator, contact, "service_reply")
+    assert stopped["decision"] == "deny" and "suppressed" in [r["code"] for r in stopped["reasons"]]
+    with db(app) as session:
+        rows = list(session.scalars(select(SuppressionEntry).where(SuppressionEntry.contact_id.is_not(None))))
+    assert {(str(r.contact_id), r.key_id) for r in rows} == {(contact, "rot2"), (contact, original.split(":")[0])}
+    # 2. The stranger becomes a contact after the rotation (new key): the earlier opt-out still applies.
+    account = plain_account(app, org, "Stranger School (Synthetic)")
+    created = add_contact(client, operator, account, "+92 000 0000555")
+    assert created.status_code == 201, created.text
+    later = evaluate(client, operator, created.json()["id"], "marketing")
+    assert later["decision"] == "deny" and "suppressed" in [r["code"] for r in later["reasons"]]
+    view = client.get(f"/api/v1/contacts/{created.json()['id']}").json()
+    assert view["suppressed"] and view["suppression"]["reason"] == "opt_out"
