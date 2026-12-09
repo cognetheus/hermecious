@@ -78,3 +78,10 @@ This amendment does not change the status line above.
   - Positions are kept when threads are deleted, so `inbox.rebuild` restores the same values. A message without a position, which is never committed by the processor, is positioned by the rebuild in arrival order.
   - The migration numbers existing messages per party in arrival order and maps each existing review marker onto that numbering.
 - **§2, foreign keys.** `inbox_threads.reviewed_by` now references `users(organization_id, id)` through `fk_inbox_threads_org_reviewer`. Before this, it was a plain `users.id` key that could name a user of another organization.
+
+## Amendment (proposed, awaiting owner): derived copies and when the purge runs (audit G15)
+
+This note describes current code. It does not change this ADR's status.
+
+- **P6.1 intent evidence.** From `intent-rules-1.3`, `intent_observations.result_json` stores evidence as offsets and pattern reasons only, never message text. The timeline quotes evidence from the unsealed message only while that text is `available`. Rows written by `intent-rules-1.0`–`1.2` still contain quoted fragments. They are no longer served, but they stay in the append-only table until the owner decides on a scrub (see ADR-031, audit G15 amendment).
+- **When the purge runs.** Expired text is never served: `message_text` reports `expired` once the message is older than 90 days. The ciphertext itself is removed only when the P5.2 processor handles an item for the same connection, or when the owner runs a rebuild. On a quiet connection, expired ciphertext can therefore stay stored past 90 days. A periodic retention sweep would need a scheduled job; whether to add one is an owner decision.

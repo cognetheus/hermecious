@@ -7,6 +7,8 @@
   unique per (message, classifier version, source revision), so retries add nothing and a new version appends.
 - **Reviews:** an operator confirms or corrects an observation. The review is stored separately, audited, and
   changes nothing else: not the observation, not the classifier, not consent or suppression.
+- **No stored message text (ADR-029):** evidence is persisted as offsets and pattern reasons only. `views` quotes it
+  from the unsealed message while that text is still `available`; after the retention period no quote is served.
 """
 
 import hashlib
@@ -54,10 +56,33 @@ def record(
             schema_version=observation.schema_version, classifier_version=observation.classifier_version,
             source_revision=_revision(text, state), primary_intent=observation.primary_intent,
             requires_human_review=observation.requires_human_review,
-            result_json=observation.model_dump(mode="json"), created_at=now,
+            result_json=_without_text(observation.model_dump(mode="json")), created_at=now,
         )
         .on_conflict_do_nothing(constraint="uq_intent_observations_version")
     )  # fmt: skip
+
+
+def _without_text(result: dict[str, Any]) -> dict[str, Any]:
+    """The stored copy: evidence keeps offsets and reasons, never the quoted message text."""
+    return result | {"evidence": [{k: v for k, v in e.items() if k != "text"} for e in result["evidence"]]}
+
+
+def _quoted_evidence(evidence: list[dict[str, Any]], text: str | None) -> list[dict[str, Any]]:
+    """Quote each span from the currently available text; without it (expired, unreadable) offsets only."""
+    out = []
+    for e in evidence:
+        span = {k: v for k, v in e.items() if k != "text"}  # rows written before audit G15 may still carry text
+        start, end = span.get("start"), span.get("end")
+        if text is not None and isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(text):
+            span["text"] = text[start:end]
+        out.append(span)
+    return out
+
+
+def _failed(message_id: uuid.UUID, exc: Exception) -> None:
+    """The error class only: a validation error's message can quote the inbound text."""
+    logger.error("intent.classify_failed",
+                 extra={"context": {"message_id": str(message_id), "error_class": type(exc).__name__}})  # fmt: skip
 
 
 def record_safely(
@@ -69,16 +94,21 @@ def record_safely(
             message = db.get(ProviderInboundMessage, message_id)
             if message is not None:
                 record(db, message, item, keys, now)
-    except Exception:
-        logger.exception("intent.classify_failed", extra={"context": {"message_id": str(message_id)}})
+    except Exception as exc:
+        _failed(message_id, exc)
 
 
 def backfill(
     db: Session, org: uuid.UUID, connection_id: uuid.UUID, keys: Keyring | None, now: datetime,
     ctx: job_registry.JobContext | None = None,
 ) -> dict[str, int]:  # fmt: skip
-    """Classify every signed inbound message that has no observation for the current classifier version."""
+    """Classify every signed inbound message that has no observation for the current classifier version.
+
+    Each message is recorded in its own savepoint: one that cannot be recorded is skipped and counted (logged by
+    error class only), so it never blocks the messages after it; the next backfill tries it again.
+    """
     done = 0
+    failed: set[uuid.UUID] = set()
     while True:
         if ctx is not None:
             job_registry.keep_alive(ctx)
@@ -91,16 +121,21 @@ def backfill(
             .join(ProviderEventItem, ProviderEventItem.id == ProviderInboundMessage.event_item_id)
             .where(ProviderInboundMessage.organization_id == org,
                    ProviderInboundMessage.provider_connection_id == connection_id,
-                   ProviderInboundMessage.id.not_in(classified))
+                   ProviderInboundMessage.id.not_in(classified), ProviderInboundMessage.id.not_in(failed))
             .order_by(ProviderEventItem.arrival_seq)
             .limit(BATCH)
         ).all()  # fmt: skip
         if not rows:
-            return {"classified": done}
+            return {"classified": done, "failed": len(failed)}
         for message, item in rows:
-            record(db, message, item, keys, now)
+            try:
+                with db.begin_nested():
+                    record(db, message, item, keys, now)
+                done += 1
+            except Exception as exc:
+                failed.add(message.id)
+                _failed(message.id, exc)
         db.commit()
-        done += len(rows)
 
 
 def request_backfill(db: Session, *, actor: Actor, clock: Clock, environment: str) -> uuid.UUID:
@@ -127,8 +162,14 @@ def request_backfill(db: Session, *, actor: Actor, clock: Clock, environment: st
 # --- reads ---------------------------------------------------------------------------------------------------------
 
 
-def views(db: Session, org: uuid.UUID, message_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict[str, Any]]:
-    """The newest observation for the current classifier version, per message, with its newest review."""
+def views(
+    db: Session, org: uuid.UUID, message_ids: list[uuid.UUID], texts: dict[uuid.UUID, str | None] | None = None
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """The newest observation for the current classifier version, per message, with its newest review.
+
+    `texts` holds each message's currently available text (None once expired or unreadable). Evidence is quoted only
+    from it, so nothing of a message is served after its retention period.
+    """
     if not message_ids:
         return {}
     rows = db.scalars(
@@ -153,6 +194,7 @@ def views(db: Session, org: uuid.UUID, message_ids: list[uuid.UUID]) -> dict[uui
     for message_id, row in latest.items():
         latest_review = reviews.get(row.id)
         out[message_id] = row.result_json | {
+            "evidence": _quoted_evidence(row.result_json.get("evidence", []), (texts or {}).get(message_id)),
             "observation_id": str(row.id),
             "review": {"decision": latest_review.decision, "corrected_primary": latest_review.corrected_primary,
                        "note": latest_review.note, "reviewed_at": latest_review.reviewed_at.isoformat()}
