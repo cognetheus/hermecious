@@ -59,7 +59,10 @@ def offer_view(db: Session, org: uuid.UUID, account: Account, offer_id: uuid.UUI
     assert offer is not None  # noqa: S101  # narrowed above
     revision = db.get(OfferRevision, offer.published_revision_id) if offer.published_revision_id else None
     published = bool(
-        offer.status == OfferStatus.PUBLISHED and revision is not None and revision.state == RevisionState.PUBLISHED
+        offer.status == OfferStatus.PUBLISHED
+        and revision is not None
+        and revision.state == RevisionState.PUBLISHED
+        and revision.offer_id == offer.id
     )
     codes: tuple[str, ...] = ()
     if published and revision is not None:

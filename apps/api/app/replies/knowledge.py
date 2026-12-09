@@ -85,7 +85,7 @@ def snapshot(db: Session, org: uuid.UUID, offer_id: uuid.UUID | None, now: datet
     revision = db.scalar(
         select(OfferRevision).where(
             OfferRevision.organization_id == org, OfferRevision.id == offer.published_revision_id,
-            OfferRevision.state == "published",
+            OfferRevision.offer_id == offer.id, OfferRevision.state == "published",
         )
     )  # fmt: skip
     if revision is None:  # pragma: no cover  # composite FK and publication invariants

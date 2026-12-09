@@ -8,6 +8,7 @@ import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 import psycopg
@@ -20,6 +21,7 @@ from app.auth.models import Role, User
 from app.core.clock import FixedClock
 from app.core.settings import Settings
 from app.offers import schemas
+from app.offers import service as offers_service
 from app.offers.models import Offer, OfferRevision
 from app.offers.seed import CODE, seed_school_admin_starter
 from tests.integration.auth_helpers import add_organization, add_user, db, logged_in, mutation_headers
@@ -123,6 +125,11 @@ def revision_rows(app: FastAPI) -> list[OfferRevision]:
         return list(session.scalars(select(OfferRevision).order_by(OfferRevision.revision)))
 
 
+def offers(app: FastAPI) -> list[Offer]:
+    with db(app) as session:
+        return list(session.scalars(select(Offer).order_by(Offer.code)))
+
+
 def offer_row(app: FastAPI, offer_id: str) -> Offer:
     with db(app) as session:
         offer = session.get(Offer, uuid.UUID(offer_id))
@@ -181,6 +188,47 @@ def test_seed_cli_needs_exactly_one_owner_and_never_publishes(app: FastAPI, app_
         assert all(r.state == "draft" for r in session.scalars(select(OfferRevision)))
 
 
+def test_seed_repairs_an_offer_left_without_its_starter_revision(
+    team: Team, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit F034: a crash between the offer commit and the revision commit must not leave a hollow offer."""
+    real_create_revision = offers_service.create_revision
+
+    def crash(*args: Any, **kwargs: Any) -> OfferRevision:
+        raise psycopg.OperationalError("connection lost between the two seed commits")
+
+    monkeypatch.setattr(offers_service, "create_revision", crash)
+    with db(team.app) as session:
+        owner = session.get(User, team.user_ids[Role.OWNER])
+        assert owner is not None
+        with pytest.raises(psycopg.OperationalError):
+            seed_school_admin_starter(session, owner=owner, clock=clock)
+    assert [(o.code, o.current_draft_revision_id) for o in offers(team.app)] == [(CODE, None)]
+    assert revision_rows(team.app) == []
+
+    monkeypatch.setattr(offers_service, "create_revision", real_create_revision)
+    with db(team.app) as session:
+        owner = session.get(User, team.user_ids[Role.OWNER])
+        assert owner is not None
+        repaired = seed_school_admin_starter(session, owner=owner, clock=clock)
+        again = seed_school_admin_starter(session, owner=owner, clock=clock)
+    assert again.id == repaired.id and again.version == repaired.version == 2
+    [revision] = revision_rows(team.app)
+    assert (revision.revision, revision.state, revision.approved_claims_json) == (1, "draft", [])
+    assert {c["readiness"] for c in revision.capability_matrix_json} == {"unverified"}
+    assert offer_row(team.app, str(repaired.id)).current_draft_revision_id == revision.id
+
+
+def test_seed_leaves_an_offer_with_owner_revisions_alone(team: Team, clock: FixedClock) -> None:
+    offer = team.new_offer(CODE)
+    team.new_revision(offer)
+    with db(team.app) as session:
+        owner = session.get(User, team.user_ids[Role.OWNER])
+        assert owner is not None
+        seed_school_admin_starter(session, owner=owner, clock=clock)
+    assert [r.capability_version for r in revision_rows(team.app)] == ["build-2026-10-20"]
+
+
 # --- OFFER-02 ------------------------------------------------------------------------------------
 
 
@@ -200,6 +248,44 @@ def test_observer_is_read_only_and_never_sees_drafts(team: Team) -> None:
     team.new_revision(offer)
     assert team.get(Role.OBSERVER, f"/api/v1/offers/{offer['id']}").json()["revisions"] == []
     assert team.publish(offer["id"], 1, role=Role.OBSERVER).status_code == 403
+
+
+@pytest.mark.parametrize("role", [Role.OPERATOR, Role.OBSERVER])
+def test_only_the_owner_can_archive(team: Team, role: Role) -> None:
+    """Audit F032: archiving withdraws selling, so it is owner-only like publishing."""
+    offer = team.new_offer()
+    team.new_revision(offer)
+    assert team.publish(offer["id"], 1).status_code == 200
+    before = offer_row(team.app, offer["id"])
+    denied = team.post(role, f"/api/v1/offers/{offer['id']}/archive", {"expected_version": before.version})
+    assert denied.status_code == 403 and denied.json()["error"]["code"] == "FORBIDDEN"
+    after = offer_row(team.app, offer["id"])
+    assert (after.status, after.version, after.published_revision_id) == (
+        "published",
+        before.version,
+        before.published_revision_id,
+    )
+    assert [r.state for r in revision_rows(team.app)] == ["published"]
+    assert team.get(Role.OWNER, f"/api/v1/offers/{offer['id']}/sales-ready").status_code == 200
+
+
+@pytest.mark.parametrize("action", ["archive", "revisions"])
+@pytest.mark.parametrize("csrf", ["missing", "forged"])
+def test_archive_and_revision_posts_need_csrf(team: Team, action: str, csrf: str) -> None:
+    """Audit F032: CSRF on every unsafe offer route, not only /publish."""
+    offer = team.new_offer()
+    team.new_revision(offer)
+    before = offer_row(team.app, offer["id"])
+    body: dict[str, Any] = {"expected_version": before.version}
+    if action == "revisions":
+        body["content"] = content()
+    headers = {"Origin": "http://localhost:3000"} if csrf == "missing" else mutation_headers("forged")
+    for role in (Role.OWNER, Role.OPERATOR):
+        response = team.clients[role].post(f"/api/v1/offers/{offer['id']}/{action}", json=body, headers=headers)
+        assert response.status_code == 403, (role, response.text)
+    after = offer_row(team.app, offer["id"])
+    assert (after.status, after.version) == ("draft", before.version)
+    assert [r.state for r in revision_rows(team.app)] == ["draft"]
 
 
 # --- OFFER-03 ------------------------------------------------------------------------------------
@@ -335,6 +421,53 @@ def test_stale_writers_get_409(team: Team) -> None:
     assert late.status_code == 409 and "reload and retry" in late.json()["error"]["message"]
     assert team.publish(offer["id"], 1, version=stale).status_code == 409
     assert len(revision_rows(team.app)) == 1
+
+
+def test_republishing_retires_the_previous_revision(team: Team) -> None:
+    offer = team.new_offer()
+    team.new_revision(offer)
+    assert team.publish(offer["id"], 1).status_code == 200
+    team.new_revision(offer, content(capability_version="build-2026-10-22"))
+    assert team.publish(offer["id"], 2).status_code == 200
+    assert [(r.revision, r.state) for r in revision_rows(team.app)] == [(1, "retired"), (2, "published")]
+    sellable = team.get(Role.OWNER, f"/api/v1/offers/{offer['id']}/sales-ready").json()
+    assert (sellable["revision"], sellable["capability_version"]) == (2, "build-2026-10-22")
+
+
+POINTER_ATTACKS = {
+    "fk_offers_org_published": "UPDATE offers SET published_revision_id = %(revision)s WHERE id = %(id)s",
+    "fk_offers_org_current_draft": "UPDATE offers SET current_draft_revision_id = %(revision)s WHERE id = %(id)s",
+}
+
+
+def test_database_refuses_a_second_published_revision_and_cross_offer_pointers(
+    team: Team, app_settings: Settings
+) -> None:
+    """Audit F031: one published revision per offer, and pointers never name another offer's revision."""
+    first = team.new_offer("school_fees_pro")
+    team.new_revision(first)
+    assert team.publish(first["id"], 1).status_code == 200
+    team.new_revision(first, content(capability_version="build-2026-10-22"))
+    second = team.new_offer("school_admissions")
+    team.new_revision(second)
+    rows = {(str(r.offer_id), r.revision): r.id for r in revision_rows(team.app)}
+    owner = team.user_ids[Role.OWNER]
+    with psycopg.connect(str(app_settings.database_url), autocommit=True) as conn:
+        with pytest.raises(psycopg.errors.UniqueViolation, match="uq_offer_revisions_one_published"):
+            conn.execute(
+                "UPDATE offer_revisions SET state = 'published', approved_by = %(user)s, approved_at = now(),"
+                " published_at = now() WHERE id = %(id)s",
+                {"user": owner, "id": rows[(first["id"], 2)]},
+            )
+        for constraint, sql in POINTER_ATTACKS.items():
+            with pytest.raises(psycopg.errors.ForeignKeyViolation, match=constraint):
+                conn.execute(sql, {"revision": rows[(second["id"], 1)], "id": first["id"]})
+    assert [(r.revision, r.state) for r in revision_rows(team.app) if str(r.offer_id) == first["id"]] == [
+        (1, "published"),
+        (2, "draft"),
+    ]
+    sellable = team.get(Role.OWNER, f"/api/v1/offers/{first['id']}/sales-ready").json()
+    assert (sellable["code"], sellable["revision"]) == ("school_fees_pro", 1)
 
 
 def test_publish_racing_archive_leaves_a_consistent_state(team: Team) -> None:
@@ -480,6 +613,117 @@ def test_invented_commitments_cannot_be_published(team: Team, summary: str) -> N
     team.new_revision(offer, content(capability_matrix=[claim("fee_tracking", summary=summary)]))
     refused = team.publish(offer["id"], 1)
     assert refused.status_code == 400 and "commitment" in refused.json()["error"]["message"]
+
+
+def assert_never_sellable(team: Team, offer_id: str) -> None:
+    row = offer_row(team.app, offer_id)
+    assert (row.status, row.published_revision_id) == ("draft", None)
+    assert [(r.state, r.approved_by) for r in revision_rows(team.app)] == [("draft", None)]
+    sellable = team.get(Role.OWNER, f"/api/v1/offers/{offer_id}/sales-ready")
+    assert sellable.status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {"dependencies": ["Integrates with QuickBooks and Odoo"]},
+            "dependency 1 contains a delivery, SLA, guarantee or integration commitment",
+        ),
+        (
+            {"dependencies": ["School provides a fee schedule spreadsheet", "Go-live guaranteed within 2 weeks"]},
+            "dependency 2 contains a delivery, SLA, guarantee or integration commitment",
+        ),
+        (
+            {"exclusions": ["99.9% uptime SLA included"]},
+            "exclusion 1 states a delivery, SLA, guarantee or integration commitment without denying it",
+        ),
+    ],
+    ids=["dependency-integration", "dependency-go-live", "exclusion-sla"],
+)
+def test_commitments_outside_claims_cannot_be_published(team: Team, overrides: dict[str, Any], message: str) -> None:
+    """Audit F028 / OFFER-09: every string sales-ready exposes is screened, not only claim text."""
+    offer = team.new_offer()
+    assert team.new_revision(offer, content(**overrides)).status_code == 201
+    refused = team.publish(offer["id"], 1)
+    assert refused.status_code == 400 and refused.json()["error"]["message"] == message
+    assert_never_sellable(team, offer["id"])
+
+
+def test_an_exclusion_may_deny_a_commitment(team: Team) -> None:
+    offer = team.new_offer()
+    team.new_revision(offer, content(exclusions=["No uptime SLA is offered", "Go-live dates are not guaranteed"]))
+    assert team.publish(offer["id"], 1).status_code == 200
+    sellable = team.get(Role.OWNER, f"/api/v1/offers/{offer['id']}/sales-ready").json()
+    assert sellable["exclusions"] == ["No uptime SLA is offered", "Go-live dates are not guaranteed"]
+
+
+def test_commitment_in_the_audience_is_refused_at_creation_and_at_publication(
+    team: Team, app_settings: Settings
+) -> None:
+    """Audit F028: the audience is immutable and shown in sales-ready, so it is screened twice."""
+    created = team.post(
+        Role.OPERATOR, "/api/v1/offers", {"code": "fast_start", "audience": "Schools needing go-live within 2 weeks"}
+    )
+    assert created.status_code == 400
+    assert created.json()["error"]["message"] == (
+        "audience contains a delivery, SLA, guarantee or integration commitment"
+    )
+    assert offers(team.app) == []
+
+    offer = team.new_offer()
+    team.new_revision(offer)
+    with psycopg.connect(str(app_settings.database_url), autocommit=True) as conn:  # a row written before the rule
+        conn.execute(
+            "UPDATE offers SET audience = %(audience)s WHERE id = %(id)s",
+            {"audience": "Schools wanting a 99.9% uptime SLA", "id": offer["id"]},
+        )
+    refused = team.publish(offer["id"], 1)
+    assert refused.status_code == 400 and refused.json()["error"]["message"] == (
+        "offer audience contains a delivery, SLA, guarantee or integration commitment"
+    )
+    assert_never_sellable(team, offer["id"])
+
+
+def test_future_dated_evidence_cannot_be_published_until_it_is_past(team: Team, clock: FixedClock) -> None:
+    """Audit F029: evidence recorded after "now" is refused, so it cannot look fresh to later age checks."""
+    later = (clock.now() + timedelta(minutes=5)).isoformat()
+    evidence = [{**EVIDENCE[0], "recorded_at": later}, EVIDENCE[1]]
+    offer = team.new_offer()
+    assert team.new_revision(offer, content(evidence_references=evidence)).status_code == 201
+    refused = team.publish(offer["id"], 1)
+    assert refused.status_code == 400 and refused.json()["error"]["message"] == (
+        "evidence internal-demo:fees-2026-10 is dated in the future"
+    )
+    assert_never_sellable(team, offer["id"])
+    clock.advance(timedelta(minutes=10))  # within the session lifetime
+    assert team.publish(offer["id"], 1).status_code == 200
+
+
+def test_draft_rows_store_only_individually_sellable_proposals(team: Team) -> None:
+    """Audit F030: approved_claims never holds a planned or unevidenced proposal, even on a draft."""
+    offer = team.new_offer()
+    body = content(
+        capability_matrix=[
+            claim("fee_tracking"),
+            claim("ai_timetable", readiness="planned"),
+            claim("parent_portal", evidence_refs=[]),
+            claim("transport", summary="Integrates with Odoo"),
+        ]
+    )
+    created = team.new_revision(offer, body)
+    assert created.status_code == 201
+    assert [c["capability_code"] for c in created.json()["approved_claims"]] == ["fee_tracking"]
+    assert [c["capability_code"] for c in created.json()["capability_matrix"]] == [
+        "fee_tracking",
+        "ai_timetable",
+        "parent_portal",
+        "transport",
+    ]
+    [row] = revision_rows(team.app)
+    assert [c["capability_code"] for c in row.approved_claims_json] == ["fee_tracking"]
+    assert team.publish(offer["id"], 1).status_code == 400  # the failing proposals still block publication
+    assert_never_sellable(team, offer["id"])
 
 
 # --- OFFER-10 ------------------------------------------------------------------------------------

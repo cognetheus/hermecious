@@ -2,12 +2,13 @@
 
 Creates `school_admin_starter` under `schools` with every candidate module
 `unverified`, nothing approved for sales, no evidence and no prices. Running
-it again changes nothing. It never publishes.
+it again changes nothing, except that it repairs a run that stopped between
+committing the offer and its starter revision. It never publishes.
 """
 
 import sys
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.accounts.models import Vertical
@@ -16,7 +17,7 @@ from app.auth.service import Actor
 from app.core.clock import Clock, SystemClock
 from app.core.settings import SettingsError, load_settings
 from app.offers import schemas, service
-from app.offers.models import Offer
+from app.offers.models import Offer, OfferRevision, OfferStatus
 from app.persistence.db import make_engine, make_session_factory
 
 CODE = "school_admin_starter"
@@ -41,7 +42,11 @@ def starter_content() -> schemas.RevisionContent:
 def seed_school_admin_starter(db: Session, *, owner: User, clock: Clock) -> Offer:
     existing = db.scalar(select(Offer).where(Offer.organization_id == owner.organization_id, Offer.code == CODE))
     if existing is not None:
-        return existing
+        revisions = db.scalar(
+            select(func.count()).select_from(OfferRevision).where(OfferRevision.offer_id == existing.id)
+        )
+        if revisions or existing.status != OfferStatus.DRAFT:
+            return existing
     actor = Actor(
         user_id=owner.id,
         organization_id=owner.organization_id,
@@ -49,12 +54,15 @@ def seed_school_admin_starter(db: Session, *, owner: User, clock: Clock) -> Offe
         session_id=owner.id,  # not a session; seeding runs outside HTTP
         verifier="",
     )
-    vertical = db.scalar(select(Vertical).where(Vertical.slug == "schools"))
-    if vertical is None:
-        raise RuntimeError("schools vertical missing; run migrations first")
-    offer = service.create_offer(
-        db, actor=actor, clock=clock, vertical_id=vertical.id, code=CODE, audience="Independent schools in Lahore"
-    )
+    if existing is not None:  # a previous run committed the offer but stopped before its starter revision
+        offer = existing
+    else:
+        vertical = db.scalar(select(Vertical).where(Vertical.slug == "schools"))
+        if vertical is None:
+            raise RuntimeError("schools vertical missing; run migrations first")
+        offer = service.create_offer(
+            db, actor=actor, clock=clock, vertical_id=vertical.id, code=CODE, audience="Independent schools in Lahore"
+        )
     service.create_revision(
         db, actor=actor, clock=clock, offer_id=offer.id, expected_version=offer.version, content=starter_content()
     )

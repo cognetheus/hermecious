@@ -68,6 +68,8 @@ def create_offer(db: Session, *, actor: Actor, clock: Clock, vertical_id: uuid.U
         audience = clean_text(audience, "audience", 200)
     except PolicyViolation as exc:
         raise InvalidRequest(str(exc)) from None
+    if schemas.commitment(audience):  # the audience is immutable and shown in sales-ready; publish re-checks it
+        raise InvalidRequest("audience contains a delivery, SLA, guarantee or integration commitment")
     now = clock.now()
     offer = Offer(
         organization_id=actor.organization_id,
@@ -112,7 +114,8 @@ def create_revision(
         revision=latest + 1,
         state=RevisionState.DRAFT,
         capability_version=content.capability_version,
-        approved_claims_json=[c.model_dump(mode="json") for c in content.approved_claims()],
+        # Only proposals that individually pass the sellability checks; owner sign-off comes with publication.
+        approved_claims_json=[c.model_dump(mode="json") for c in schemas.sellable_proposals(content)],
         capability_matrix_json=[c.model_dump(mode="json") for c in content.capability_matrix],
         price_rules_json=[p.model_dump(mode="json") for p in content.price_rules],
         exclusions_json=list(content.exclusions),
@@ -162,18 +165,19 @@ def publish(
     if content.digest() != revision.content_sha256:  # stored content no longer matches its digest
         db.rollback()
         raise Conflict("Revision content failed its integrity check")
+    now = clock.now()
     try:
-        schemas.assert_publishable(content)
+        schemas.assert_publishable(content, audience=offer.audience, now=now)
     except schemas.PublicationRefused as exc:
         db.rollback()
         logger.info("offer.publication_refused")
         raise InvalidRequest(str(exc)) from None
 
-    now = clock.now()
     if offer.published_revision_id is not None:
         previous = db.get(OfferRevision, offer.published_revision_id)
         if previous is not None and previous.state == RevisionState.PUBLISHED:
             previous.state = RevisionState.RETIRED
+            db.flush()  # retire first: the database allows one published revision per offer (migration 0034)
     revision.state = RevisionState.PUBLISHED
     revision.approved_by = actor.user_id
     revision.approved_at = now
@@ -228,7 +232,12 @@ def sales_ready(db: Session, *, actor: Actor, offer_id: uuid.UUID) -> dict[str, 
     _require(actor, Capability.READ)
     offer = _offer(db, actor, offer_id)
     revision = db.get(OfferRevision, offer.published_revision_id) if offer.published_revision_id else None
-    if offer.status != OfferStatus.PUBLISHED or revision is None or revision.state != RevisionState.PUBLISHED:
+    if (
+        offer.status != OfferStatus.PUBLISHED
+        or revision is None
+        or revision.state != RevisionState.PUBLISHED
+        or revision.offer_id != offer.id  # never serve another offer's claims under this offer's code
+    ):
         raise Conflict(NOT_SELLABLE)
     content = content_of(revision)
     return {

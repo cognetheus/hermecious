@@ -10,7 +10,17 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -38,16 +48,17 @@ class Offer(Base):
         CheckConstraint("code ~ '^[a-z][a-z0-9_]{2,99}$'", name="code_format"),
         CheckConstraint("version >= 1", name="version_positive"),
         CheckConstraint("status <> 'published' OR published_revision_id IS NOT NULL", name="published_has_revision"),
-        # Revision pointers stay inside the organization; created after offer_revisions (cycle).
+        # Revision pointers stay inside the organization AND on this offer (migration 0034); created after
+        # offer_revisions (cycle).
         ForeignKeyConstraint(
-            ["organization_id", "current_draft_revision_id"],
-            ["offer_revisions.organization_id", "offer_revisions.id"],
+            ["organization_id", "id", "current_draft_revision_id"],
+            ["offer_revisions.organization_id", "offer_revisions.offer_id", "offer_revisions.id"],
             name="fk_offers_org_current_draft",
             use_alter=True,
         ),
         ForeignKeyConstraint(
-            ["organization_id", "published_revision_id"],
-            ["offer_revisions.organization_id", "offer_revisions.id"],
+            ["organization_id", "id", "published_revision_id"],
+            ["offer_revisions.organization_id", "offer_revisions.offer_id", "offer_revisions.id"],
             name="fk_offers_org_published",
             use_alter=True,
         ),
@@ -71,6 +82,11 @@ class OfferRevision(Base):
     __table_args__ = (
         UniqueConstraint("organization_id", "offer_id", "revision"),
         UniqueConstraint("organization_id", "id"),
+        UniqueConstraint("organization_id", "offer_id", "id"),
+        # No split-brain: at most one published revision per offer, whatever writes the row (migration 0034).
+        Index(
+            "uq_offer_revisions_one_published", "offer_id", unique=True, postgresql_where=text("state = 'published'")
+        ),
         ForeignKeyConstraint(
             ["organization_id", "offer_id"],
             ["offers.organization_id", "offers.id"],
