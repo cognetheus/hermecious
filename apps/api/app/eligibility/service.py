@@ -65,6 +65,7 @@ EXPLANATIONS = {
     "inbound_context_invalid": "The inbound message time is invalid.",
     "service_window_closed": "The 24-hour service window after the last inbound message has closed.",
     "campaign_required": "Business-initiated messages need a campaign.",
+    "account_archived": "The account is archived.",
     "not_approved_for_drafting": "The account is not approved in this campaign.",
     "excluded": "The account is excluded from this campaign.",
     "evidence_quality_gate_closed": "The evidence-quality gate is closed.",

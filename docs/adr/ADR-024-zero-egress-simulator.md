@@ -33,6 +33,11 @@
   5. **P4.3 `decide()`** for the approval's exact contact, template and campaign, with usage counts **from this run only**;
   6. then the transport.
 - **Per-item commits.** Items commit one at a time, and a retried job skips accounts already recorded, so there is one logical result per account.
+- **Fresh state per item.** Sessions do not expire on commit, so the executor expires its session before each item. A campaign pause or cancel, an account archive, or a member exclusion committed mid-run is therefore seen by the remaining items.
+- **Frozen pool.** The candidate ids are stored in `account_ids` at the first attempt. Retries use the same accounts in the same order.
+- **Runtime budget.** Each attempt runs for at most 45 seconds (`RUN_SECONDS`), inside the 60-second job lease. The next attempt resumes after the items already recorded.
+- **Orphan recovery.** If a run's worker is gone for good (its job is dead or finished), creating a new run marks it `failed` with `worker_lost`, and cancelling it finishes it as `cancelled` with `worker_lost`. Otherwise an active run still blocks a second run with 409.
+- **Scenarios on readiness runs** are refused with 400. A readiness run uses `all_allow` only.
 - **Cancellation** is checked before each item.
 - **Readiness mode** (live campaigns, or production) never invokes the transport.
 
@@ -48,7 +53,7 @@
 |---|---|
 | `all_allow` | No change |
 | `opt_out_mid_run` | A simulated STOP from the 2nd recipient |
-| `quiet_hours` | Evaluates at 19:00 Asia/Karachi on the request day |
+| `quiet_hours` | Evaluates at the request time if business hours are already closed. Otherwise evaluates at that day's closing time, 18:00 Asia/Karachi (`policy.WORK_END`). |
 | `quota` | Starts usage at cap − 1 |
 | `stale_approval` | Checks approvals 7 days + 1 second later |
 | `provider_429_mock` | A 429 on the first transport attempt |

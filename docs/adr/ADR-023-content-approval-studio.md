@@ -57,7 +57,7 @@ All three lock the campaign row, which serialises reviewers, and are idempotent:
 - `not_reviewed`, `rejected` or `revoked`;
 - or, for an approval: `approved_content` if every dependency is still current, otherwise `approval_stale` with reasons.
 
-The dependencies checked are expiry, newer revision, Draft Studio staleness (pause or cancel, exclusion, gate, rules, offer, assessment, evidence, cited-fact rights), grounding, a live P4.3 re-decision (suppression, revoked or expired permission, template, kill switch), permission revision and campaign revision.
+The dependencies checked are expiry, newer revision, Draft Studio staleness (pause or cancel, exclusion, gate, rules, offer, assessment, evidence, cited-fact rights), grounding, a live P4.3 re-decision (suppression, revoked or expired permission, template, kill switch), permission revision, P4.3 policy version (`policy_changed`) and campaign revision.
 
 Replays, restarts and older revisions cannot restore an approval. Every view also returns `queued: false`, `sent: false`, `whatsapp_template_approved: false` and `production_ready: false`.
 

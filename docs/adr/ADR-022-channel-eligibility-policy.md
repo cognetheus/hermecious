@@ -62,6 +62,17 @@ Decisions are `allow_for_simulation`, `deny` or `defer`. Every deny reason is re
 - **Clients cannot supply** `last_inbound_at`, `verified` or a template status (`extra="forbid"`).
 - **Usage counters are zero:** no send ledger exists. P4.5 simulations will feed them.
 
+### Amendment (proposed, awaiting owner): later inputs and current code (audit 2026-12, G12)
+
+This note records how the code now differs from §1 and §4. It does not change this ADR's status.
+
+- **Template state from Meta (P5.5).** `decide()` also accepts `template_ref` values of the form `meta:<template id>`. They are read from the organization's synced `provider_templates` catalog. A row counts as a provider record only if it was fetched within the last 24 hours and is `supported`. Otherwise the template is treated as unknown (`template_unverified`). Fixture templates (`fx_…`) still need a synthetic account outside production.
+- **Verified service windows (P5.2).** For `service_reply` with no `inbound_ref`, `decide()` uses the contact's `provider_service_windows` row, which is set only from a signed, verified inbound webhook message from that exact contact. Fixture inbound refs (`fx_…`) still need a synthetic account outside production. The integration tests now cover both the real-account and the production refusal for inbound fixtures.
+- **Fixture inbound times are absolute.** `fx_inbound_hello_v1` and `fx_inbound_fee_question_v1` were received at 2026-10-23T05:00Z. On a real clock their 24-hour window closed at 2026-10-24T05:00Z, so every evaluation that uses one now returns `service_window_closed`. Whether to make them relative ("received 2 hours ago") is an open owner question.
+- **Suppression across a key rotation (code tightened).** When the number is at hand, suppressions are now written under every key that matters. A new contact inherits a suppression stored under an older key, and an inbound STOP also suppresses a contact stored under an older key. A stored contact's own lookup still matches only its own key.
+- **Canonical numbers (code tightened).** A `(0)` trunk marker, and a trunk 0 between `+92` and a mobile prefix (`+92 0300…`, `0092 0300…`), are dropped before hashing. They no longer produce a second identity. Contacts stored before this change in the `+9203…` form keep their old digest, because the plaintext was never kept.
+- **Campaign blocker `account_archived`.** Draft Studio's blockers can report this code. It now has an explanation.
+
 ## Consequences
 
 - **Real outreach is impossible.** There is no provider, template approval or inbound feed, and the P3.4 gate is closed.

@@ -18,6 +18,7 @@ from tests.integration.auth_helpers import db, logged_in, mutation_headers
 from tests.integration.test_campaigns import exclude, transition
 from tests.integration.test_drafts import approved, draft
 from tests.integration.test_eligibility import TEMPLATE, add_contact, counts, record, review, revoke, suppress
+from tests.integration.test_qualification import override
 from tests.integration.test_research import Org
 
 pytestmark = pytest.mark.usefixtures("app")
@@ -333,6 +334,35 @@ def test_approval_06_pause_rights_offer_exclusion_gate_and_expiry_stale_the_appr
             session, actor=org.actor, clock=app.state.clock, offer_id=ready.offer, expected_version=current.version
         )
     assert "offer_not_published" in state(client, d["id"])["stale_reasons"]
+
+
+def test_approval_06_a_reassessment_stales_the_approval(
+    app: FastAPI, client: TestClient, operator: str, ready: Setup
+) -> None:
+    """A reviewer override keeps the input digest, so only the superseded-assessment checks can catch it."""
+    d = ready.draft
+    assert approve(client, operator, d, ready.contact).status_code == 201
+    before = counts(app)
+    latest = client.get(f"/api/v1/accounts/{ready.account}/assessments").json()["latest"]
+    assert override(client, operator, ready.account, latest, decision="exclude").status_code == 201
+    stale = state(client, d["id"])
+    assert stale["state"] == "approval_stale"
+    assert {"assessment_superseded", "draft_assessment_superseded"} <= set(stale["stale_reasons"])
+    again = approve(client, operator, d, ready.contact)
+    assert again.status_code == 409, again.text
+    assert counts(app) == before  # no jobs, no outbox events
+
+
+def test_approval_06_a_cancelled_campaign_stales_the_approval(
+    app: FastAPI, client: TestClient, operator: str, ready: Setup
+) -> None:
+    d = ready.draft
+    assert approve(client, operator, d, ready.contact).status_code == 201
+    assert transition(client, operator, ready.campaign["id"], "cancel").status_code == 200
+    cancelled = state(client, d["id"])
+    assert cancelled["state"] == "approval_stale"
+    assert {"campaign_cancelled", "campaign_changed"} <= set(cancelled["stale_reasons"])
+    assert approve(client, operator, d, ready.contact).status_code == 409
 
 
 # --- APPROVAL-07 -------------------------------------------------------------------------------------------------

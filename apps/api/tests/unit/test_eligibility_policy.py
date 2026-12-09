@@ -202,3 +202,52 @@ def test_audit_eastern_digits_canonicalise_to_the_same_number(raw: str) -> None:
     assert addresses.canonical(raw) == "+923000000101"
     key = b"k" * 32
     assert addresses.digest(key, addresses.canonical(raw)) == addresses.digest(key, "+923000000101")
+
+
+# --- Audit follow-ups (G12) ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw", ["+92 (0)300 0000101", "+92-0300-0000101", "0092 0300 0000101", "+92 ( 0 ) 300 000 0101", "+9203000000101"]
+)
+def test_audit_trunk_zero_after_country_code_is_the_same_number(raw: str) -> None:
+    """`+92 (0)3xx…` must not be a second identity: suppression and duplicate checks compare digests."""
+    assert addresses.canonical(raw) == "+923000000101"
+    key = b"k" * 32
+    assert addresses.digest(key, addresses.canonical(raw)) == addresses.digest(key, addresses.canonical("0300 0000101"))
+
+
+def test_audit_trunk_zero_rule_leaves_zero_filled_fixtures_and_other_countries_intact() -> None:
+    assert addresses.canonical("+92 000 0000101") == "+920000000101"  # synthetic placeholders unchanged
+    assert addresses.canonical("+44 (0)20 7946 0000") == "+442079460000"
+    with pytest.raises(addresses.AddressError):
+        addresses.canonical("+92 (0)")
+
+
+def test_audit_elig_08_karachi_day_ahead_of_utc_caps_and_hours() -> None:
+    """19:00-23:59 UTC is already the next Asia/Karachi day: caps roll to the next *Karachi* day's opening."""
+    friday_night = datetime(2026, 10, 23, 19, 30, tzinfo=UTC)  # Saturday 00:30 Asia/Karachi
+    closed = policy.evaluate(inputs(now=friday_night))
+    assert (closed.decision, closed.reasons) == ("defer", ("outside_business_hours",))
+    assert closed.next_window_at == datetime(2026, 10, 24, 4, 0, tzinfo=UTC)  # Saturday 09:00, same Karachi day
+    capped = policy.evaluate(
+        inputs(now=friday_night, usage=policy.Usage(org_business_initiated_today=policy.DAILY_CAP))
+    )
+    assert capped.decision == "defer" and "daily_cap_reached" in capped.reasons
+    assert capped.next_window_at == datetime(2026, 10, 26, 4, 0, tzinfo=UTC)  # Sunday closed -> Monday 09:00
+    friday_evening = datetime(2026, 10, 23, 18, 59, tzinfo=UTC)  # 23:59 Friday Asia/Karachi
+    same_day = policy.evaluate(
+        inputs(now=friday_evening, usage=policy.Usage(org_business_initiated_today=policy.DAILY_CAP))
+    )
+    assert same_day.next_window_at == datetime(2026, 10, 24, 4, 0, tzinfo=UTC)  # Saturday is the next Karachi day
+
+
+def test_audit_every_campaign_blocker_has_an_explanation() -> None:
+    from app.eligibility.service import EXPLANATIONS  # noqa: PLC0415
+
+    blockers = {
+        "account_archived", "campaign_paused", "campaign_cancelled", "fixture_campaigns_are_test_only_in_production",
+        "evidence_quality_gate_closed", "not_approved_for_drafting", "excluded", "rules_changed", "offer_changed",
+        "assessment_superseded", "evidence_changed", "offer_not_published",
+    }  # fmt: skip
+    assert blockers <= set(EXPLANATIONS)

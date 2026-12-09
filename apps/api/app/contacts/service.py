@@ -282,9 +282,55 @@ def create_contact(
             {"account_id": str(account_id), "role": role, "key_id": key_id, "address": contact.address_hint},
             target_type="contact",
         )
+        _carry_suppression(db, actor, clock, contact, every)
         return {"contact_id": str(contact.id)}
 
     return _command(db, actor, clock, idempotency_key, request, run)
+
+
+def _carry_suppression(db: Session, actor: Actor, clock: Clock, contact: Contact, every: dict[str, str]) -> None:
+    """A number suppressed under an older key (before a rotation) stays suppressed under the new contact's key."""
+    prior = db.scalar(
+        select(SuppressionEntry)
+        .where(
+            SuppressionEntry.organization_id == contact.organization_id,
+            SuppressionEntry.channel == contact.channel,
+            func.concat(SuppressionEntry.key_id, ":", SuppressionEntry.address_digest).in_(
+                [f"{k}:{d}" for k, d in every.items()]
+            ),
+        )
+        .order_by(SuppressionEntry.created_at)
+        .limit(1)
+    )
+    if prior is None or (prior.key_id, prior.address_digest) == (contact.key_id, contact.address_digest):
+        return
+    carried = db.scalar(
+        insert(SuppressionEntry)
+        .values(
+            id=uuid.uuid4(),
+            organization_id=contact.organization_id,
+            channel=contact.channel,
+            key_id=contact.key_id,
+            address_digest=contact.address_digest,
+            address_hint=contact.address_hint,
+            reason=prior.reason,
+            contact_id=contact.id,
+            created_by=actor.user_id,
+            created_at=clock.now(),
+        )
+        .on_conflict_do_nothing(constraint="uq_suppression_address")
+        .returning(SuppressionEntry.id)
+    )
+    if carried is not None:
+        management._audit(
+            db,
+            actor,
+            clock,
+            "contact.suppressed",
+            contact.id,
+            {"reason": prior.reason, "key_id": contact.key_id, "source": "suppressed_under_older_key"},
+            target_type="contact",
+        )
 
 
 # --- permission evidence -------------------------------------------------------------------------------------

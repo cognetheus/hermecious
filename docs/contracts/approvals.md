@@ -48,8 +48,8 @@ All commands require owner or operator, CSRF and an `idempotency_key`. Replays r
 
 | Source | Codes |
 |---|---|
-| Approval | `approval_expired` (7 days), `newer_revision_exists`, `campaign_changed`, `permission_changed`, `production_approval_unavailable` |
-| Draft Studio | `campaign_paused`, `excluded`, `evidence_changed`, `offer_not_published`, `cited_fact_*`, … |
+| Approval | `approval_expired` (7 days), `newer_revision_exists`, `campaign_changed`, `permission_changed`, `policy_changed` (the P4.3 policy version differs from the one in the version vector), `production_approval_unavailable` |
+| Draft Studio | `campaign_paused`, `campaign_cancelled`, `account_archived`, `excluded`, `assessment_superseded` and `draft_assessment_superseded` (a newer assessment, including a reviewer override), `evidence_changed`, `offer_not_published`, `cited_fact_*`, … |
 | Grounding | `grounding_changed_*`, `verifier_*` |
 | P4.3 eligibility | `eligibility_<P4.3 code>` |
 
