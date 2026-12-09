@@ -5,6 +5,7 @@ missing or invalid value stops startup. Errors name the offending settings but
 never echo their values, and the settings repr masks every URL.
 """
 
+import ipaddress
 from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -216,6 +217,10 @@ class Settings(BaseSettings):
                 raise ValueError("HERMECIOUS_SESSION_COOKIE_SECURE")
             if any(urlsplit(o).scheme != "https" for o in origins):
                 raise ValueError("HERMECIOUS_ALLOWED_ORIGINS")
+        # ADR-010 §2: the non-Secure dev cookie is for loopback only. Any other origin needs the Secure cookie, so a
+        # networked non-production deployment cannot silently send sessions in clear text.
+        if not self.session_cookie_secure and any(not _is_loopback_origin(o) for o in origins):
+            raise ValueError("HERMECIOUS_SESSION_COOKIE_SECURE")
         return self
 
     def __repr_args__(self) -> Any:
@@ -237,6 +242,17 @@ def _is_exact_origin(origin: str) -> bool:
         and not parts.fragment
         and origin == f"{parts.scheme}://{parts.netloc}"
     )
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    """True when the origin's host is `localhost` or a loopback IP literal (127.0.0.0/8, ::1)."""
+    host = urlsplit(origin).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _setting_names(exc: ValidationError) -> list[str]:

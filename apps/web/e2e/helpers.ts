@@ -8,8 +8,9 @@ export const USERS = {
   observer: `observer-${RUN}@e2e.example`,
 };
 
-// One real login per role per Playwright process: the API's per-IP login limiter (30 / 15 min) is a security
-// control, so the suite reuses each role's session cookie instead of logging in for every test.
+// One real login per role per Playwright process: the API's login limiter allows 30 attempts per 15 min per direct
+// peer, and behind the Next proxy every browser shares one peer (ADR-010 §4), so the suite reuses each role's
+// session cookie instead of logging in for every test.
 const sessions = new Map<string, Cookie[]>();
 
 export async function login(page: Page, who: keyof typeof USERS) {
