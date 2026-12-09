@@ -48,6 +48,7 @@ function RevisionCard({ revision }: { revision: Revision }) {
           : revision.price_rules.map((p) => `${p.code} ${p.currency} ${p.amount} ${p.unit}${p.approved ? "" : " (not approved)"}`).join("; ")}
       </p>
       <p>Exclusions: {revision.exclusions.join("; ") || "none"}</p>
+      <p>Dependencies: {revision.dependencies.join("; ") || "none"}</p>
     </section>
   );
 }

@@ -4,6 +4,10 @@ Only `available`, or `limited` with explicit limitations, claims backed by
 evidence references and an approval note can be published as sellable.
 `planned` / `unverified` / `not_supported` may live in the internal matrix
 but never reach the sales-ready projection. Text is plain text only.
+
+Every sales-ready string (claims, prices, dependencies, exclusions and the offer
+audience) is screened for invented delivery, SLA, guarantee or integration
+commitments. Evidence dated after the publication instant is refused.
 """
 
 import hashlib
@@ -20,6 +24,10 @@ _FORBIDDEN = re.compile("[\u0000-\u001f\u007f‪-‮⁦-⁩<>]")
 _COMMITMENT = re.compile(
     r"(?i)\b(guarantee[ds]?|sla|uptime|go[- ]?live|deliver(?:ed|y)?\s+(?:in|within|by)|within\s+\d+\s*"
     r"(?:hours?|days?|weeks?|months?)|\d+(?:\.\d+)?\s*%\s*(?:uptime|availability)|integrat(?:es|ion|ed)\s+with)"
+)
+# An exclusion says what is NOT included, so it may name a commitment only to deny it ("No uptime SLA is offered").
+_NEGATION = re.compile(
+    r"(?i)\b(?:no|not|never|none|without|cannot|exclud(?:e[ds]?|ing)|(?:isn|aren|doesn|don|didn|wasn|weren|can|won)['’]t)\b"
 )
 
 Readiness = Literal["available", "limited", "planned", "unverified", "not_supported"]
@@ -114,30 +122,64 @@ class PublicationRefused(ValueError):
     """The revision may not be published. The message is fixed text plus validated codes."""
 
 
-def assert_publishable(content: RevisionContent) -> None:
+def commitment(text: str) -> bool:
+    """True when the text states a delivery, SLA, guarantee or integration commitment."""
+    return _COMMITMENT.search(text) is not None
+
+
+def claim_refusal(claim: CapabilityClaim) -> str | None:
+    """Why this proposed claim may not be sold (clock-independent checks), or None if it may."""
+    code = claim.capability_code
+    if claim.readiness not in SELLABLE_READINESS:
+        return f"claim {code} has readiness {claim.readiness}; only available or limited can sell"
+    if not claim.evidence_refs:
+        return f"claim {code} has no evidence reference"
+    if claim.approval_note is None:
+        return f"claim {code} has no approval note"
+    if claim.readiness == "limited" and not claim.limitations:
+        return f"claim {code} is limited but lists no limitations"
+    if any(commitment(t) for t in (claim.summary, claim.approval_note, *claim.limitations)):
+        return f"claim {code} contains a delivery, SLA, guarantee or integration commitment"
+    return None
+
+
+def sellable_proposals(content: RevisionContent) -> list[CapabilityClaim]:
+    """Proposed claims that individually pass the sellability checks (what `approved_claims_json` stores)."""
+    return [c for c in content.approved_claims() if claim_refusal(c) is None]
+
+
+def assert_publishable(content: RevisionContent, *, audience: str, now: datetime) -> None:
+    """Refuse publication unless every sales-ready string is substantiated and commitment-free.
+
+    Messages are fixed text plus validated codes or 1-based positions; free text is never echoed.
+    """
+    if commitment(audience):
+        raise PublicationRefused("offer audience contains a delivery, SLA, guarantee or integration commitment")
+    for evidence in content.evidence_references:
+        if evidence.recorded_at > now:
+            raise PublicationRefused(f"evidence {evidence.ref} is dated in the future")
     proposed = content.approved_claims()
     if not proposed:
         raise PublicationRefused("a revision needs at least one claim approved for sales")
     for claim in proposed:
-        code = claim.capability_code
-        if claim.readiness not in SELLABLE_READINESS:
-            raise PublicationRefused(
-                f"claim {code} has readiness {claim.readiness}; only available or limited can sell"
-            )
-        if not claim.evidence_refs:
-            raise PublicationRefused(f"claim {code} has no evidence reference")
-        if claim.approval_note is None:
-            raise PublicationRefused(f"claim {code} has no approval note")
-        if claim.readiness == "limited" and not claim.limitations:
-            raise PublicationRefused(f"claim {code} is limited but lists no limitations")
-        texts = [claim.summary, claim.approval_note, *claim.limitations]
-        if any(_COMMITMENT.search(t) for t in texts):
-            raise PublicationRefused(f"claim {code} contains a delivery, SLA, guarantee or integration commitment")
+        refusal = claim_refusal(claim)
+        if refusal is not None:
+            raise PublicationRefused(refusal)
     for rule in content.price_rules:
         if not rule.approved or rule.evidence_ref is None:
             raise PublicationRefused(f"price rule {rule.code} is not approved with evidence")
-        if _COMMITMENT.search(rule.description):
+        if commitment(rule.description):
             raise PublicationRefused(f"price rule {rule.code} contains a delivery, SLA or guarantee commitment")
+    for position, dependency in enumerate(content.dependencies, start=1):
+        if commitment(dependency):
+            raise PublicationRefused(
+                f"dependency {position} contains a delivery, SLA, guarantee or integration commitment"
+            )
+    for position, exclusion in enumerate(content.exclusions, start=1):
+        if commitment(exclusion) and not _NEGATION.search(exclusion):
+            raise PublicationRefused(
+                f"exclusion {position} states a delivery, SLA, guarantee or integration commitment without denying it"
+            )
 
 
 def sales_claim(claim: CapabilityClaim) -> dict[str, Any]:

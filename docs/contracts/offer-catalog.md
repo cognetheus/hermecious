@@ -2,14 +2,14 @@
 
 Hermecious must know what the products can actually do, what is only planned, and which statements the owner has authorized for sales. A sales draft must never turn a brainstorm into a promise.
 
-Code: `apps/api/app/offers/`. Migration `0004`. UI: `/offers`, `/offers/{id}`.
+Code: `apps/api/app/offers/`. Migrations `0004` and `0034`. UI: `/offers`, `/offers/{id}`.
 
 ## Model
 
 | Table | Purpose |
 |---|---|
-| `offers` | One sellable offer per `(organization_id, code)`, under a vertical (`schools`). `status` is draft, published or archived. `version` is the optimistic-concurrency counter. It holds pointers to `current_draft_revision_id` and `published_revision_id`, both organization-scoped composite FKs |
-| `offer_revisions` | **Append-only** content snapshots, numbered `revision` 1, 2, … per offer. `state` is draft, published or retired. `content_sha256` is the SHA-256 of the canonical JSON content. Creator and approver are organization-scoped user FKs, and approval timestamps are recorded |
+| `offers` | One sellable offer per `(organization_id, code)`, under a vertical (`schools`). `status` is draft, published or archived. `version` is the optimistic-concurrency counter. It holds pointers to `current_draft_revision_id` and `published_revision_id`. Both are composite FKs over `(organization_id, id, *_revision_id)` → `offer_revisions(organization_id, offer_id, id)` (migration `0034`), so a pointer can only name a revision of the same offer in the same organization |
+| `offer_revisions` | **Append-only** content snapshots, numbered `revision` 1, 2, … per offer. `state` is draft, published or retired. `content_sha256` is the SHA-256 of the canonical JSON content. Creator and approver are organization-scoped user FKs, and approval timestamps are recorded. A partial unique index (`uq_offer_revisions_one_published`, migration `0034`) allows at most one `published` revision per offer, whatever writes the row |
 
 **Immutability is enforced by the database.** Trigger `offer_revisions_immutable` refuses:
 - `DELETE`;
@@ -18,6 +18,13 @@ Code: `apps/api/app/offers/`. Migration `0004`. UI: `/offers`, `/offers/{id}`.
 - any state transition other than `draft → published`, `draft → retired` (superseded or archived) or `published → retired`.
 
 Edits always create a new revision. A CHECK requires published and retired-after-publish rows to carry `approved_by`, `approved_at` and `published_at`.
+
+**`approved_claims_json` (API field `approved_claims`).** Batch 02 §P1.3.1 describes this column as "sales-ready claims only", with owner sign-off. A revision is written as a draft, before any sign-off, so the column cannot hold signed-off claims at insert time, and the column is immutable afterwards. What it holds:
+- On every row, only the `approved_for_sales` proposals that individually pass the clock-independent sellability checks of rule 3 below (readiness, evidence reference, approval note, limitations, no commitment). A proposal that fails them is kept in `capability_matrix_json` only.
+- It carries owner sign-off only on a published row, or a retired row with `published_at` set (`approved_by`, `approved_at`). On a draft row, or a row retired without ever being published, it is a set of **proposals**, not approved claims.
+- Generators never read it. They read the sales-ready projection, which recomputes the claims from the published snapshot.
+
+> **Deviation (proposed, awaiting owner review).** The spec wording "sales-ready claims only" is met only for published and retired-after-publish rows. Renaming the API field to `proposed_for_sale` for draft rows is the alternative; it was not done because it would change the HTTP contract. Revisions written before this rule may hold proposals that fail the checks; publication always re-validates them, so none can become sellable.
 
 ## Revision content (`RevisionContent`, strict, `extra="forbid"`)
 
@@ -60,8 +67,22 @@ A revision publishes only if **all** of these hold. Otherwise the request gets 4
 3. Every approved claim:
    - has readiness `available`, or `limited` with at least one limitation;
    - has at least one evidence reference and an `approval_note`;
-   - contains **no invented commitments**: delivery timing ("within 2 weeks", "go-live", "delivered in"), SLAs or uptime, guarantees, or "integrates with …".
+   - contains **no invented commitments** in its summary, approval note or limitations: delivery timing ("within 2 weeks", "go-live", "delivered in"), SLAs or uptime, guarantees, or "integrates with …".
 4. Every price rule is `approved` with an `evidence_ref`, and contains no commitment text.
+5. No evidence reference is dated after the publication instant (`recorded_at` later than the server clock).
+6. Every other string the sales-ready projection exposes is commitment-free too:
+   - every **dependency** (refused outright if it matches the commitment pattern);
+   - every **exclusion**, unless it explicitly denies the commitment. An exclusion says what is *not* included, so "No uptime SLA is offered" or "Go-live dates are not guaranteed" pass, while "99.9% uptime SLA included" is refused. The denial must use one of: no, not, never, none, without, cannot, exclude(s/d), excluding, or a negative contraction (isn't, aren't, doesn't, don't, didn't, wasn't, weren't, can't, won't);
+   - the offer **audience**. It is fixed when the offer is created, so `POST /api/v1/offers` also refuses a commitment in it (400), and publication re-checks it.
+
+Refusal messages are fixed text plus validated codes or 1-based positions ("dependency 2 …"). Free text is never echoed.
+
+### What "expired" means (Batch 02 §0.5 P1.3 gate)
+
+The gate says unsupported, unapproved or **expired** claims cannot appear in a sales-ready offer. In this implementation:
+- A claim expires with its revision. Publishing a newer revision retires the previous one, and archiving retires the published revision. `sales-ready` serves only the offer's current published revision, so a superseded or archived claim returns 409 (OFFER-05, OFFER-07).
+- Evidence dated in the future is refused at publication (rule 5), so a typo cannot make a claim look fresh to later age checks.
+- **No maximum evidence age is enforced at publication.** A time limit that refuses or withdraws stale claims is a policy value for the owner to set. The P6.2 reply knowledge base already drops claims whose newest evidence is older than 365 days (`app/replies/knowledge.py`, from ADR-032, which is still proposed). Proposed safe default, awaiting owner sign-off: refuse publication when an approved claim's newest evidence is older than the same 365 days.
 
 **Absence of approved prices means `pricing_unavailable`, never a number.**
 
@@ -80,7 +101,7 @@ Every change locks the offer row (`SELECT … FOR UPDATE`) and compares `expecte
 
 ## Sales-ready projection (the only interface for later generators)
 
-`GET /api/v1/offers/{id}/sales-ready` returns **409** `Offer has no published, sellable revision` unless the offer is `published` and its published revision is in state `published`. On success:
+`GET /api/v1/offers/{id}/sales-ready` returns **409** `Offer has no published, sellable revision` unless the offer is `published` and its published revision is in state `published` and belongs to this offer. On success:
 
 ```json
 {
@@ -108,8 +129,10 @@ It contains only approved claims from the published snapshot. Planned, unverifie
 - candidate modules `admissions_intake`, `fee_tracking`, `student_records` and `reporting`, all `unverified`;
 - nothing approved for sales, no evidence and no prices.
 
+The offer and its starter revision are committed separately. If a run stops between the two, the next run finds a draft offer with no revisions and adds the starter revision. An offer that already has any revision, or is no longer a draft, is left alone.
+
 The seed cannot be published as-is. The owner must add evidence-backed claims in a new revision.
 
 ## Rollback
 
-On a disposable database, `alembic downgrade 0003` removes the offer tables, the trigger and the additive `users` constraint. On data-bearing databases, published revisions are historical approvals: back up and prefer a forward repair. **Never erase approved revisions** to simplify a deployment.
+On a disposable database, downgrading one step below migration `0034` restores the organization-only revision pointers and drops the one-published index, and `alembic downgrade 0003` removes the offer tables, the trigger and the additive `users` constraint. On data-bearing databases, published revisions are historical approvals: back up and prefer a forward repair. **Never erase approved revisions** to simplify a deployment.

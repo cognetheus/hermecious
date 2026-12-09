@@ -43,7 +43,12 @@ def _published_revision(db: Session, org: uuid.UUID, offer_id: uuid.UUID) -> tup
     if offer is None:
         raise NotFound()
     revision = db.get(OfferRevision, offer.published_revision_id) if offer.published_revision_id else None
-    if offer.status != OfferStatus.PUBLISHED or revision is None or revision.state != RevisionState.PUBLISHED:
+    if (
+        offer.status != OfferStatus.PUBLISHED
+        or revision is None
+        or revision.state != RevisionState.PUBLISHED
+        or revision.offer_id != offer.id
+    ):
         raise Conflict("the offer is not currently published")
     vertical = db.scalar(select(Vertical.slug).where(Vertical.id == offer.vertical_id))
     if vertical != "schools":
