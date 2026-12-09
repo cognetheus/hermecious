@@ -368,7 +368,8 @@ def timeline(
     from app.replies import service as replies  # noqa: PLC0415  # replies depend on this module
 
     inbound_ids = [src[0].id for _at, _id, src in page if isinstance(src, tuple)]
-    intents = intent.views(db, org, inbound_ids)
+    texts = {uuid.UUID(e["id"]): e["text"] for e in entries if e["type"] == "inbound"}  # None once expired
+    intents = intent.views(db, org, inbound_ids, texts)
     proposals = replies.views(db, org, inbound_ids, keys, now)
     for entry in entries:
         if entry["type"] == "inbound":

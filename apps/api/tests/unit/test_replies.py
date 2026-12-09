@@ -253,6 +253,19 @@ def test_p64_review_negated_quoted_or_object_bound_stops_are_not_opt_outs(text: 
         assert run(text, offer="priced").recommended_action != "opt_out_review_no_reply"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Our teachers' phones keep buzzing, please stop messaging us. What is the price?",  # possessive, not a quote
+        "I already said stop messaging us! How much is the fee module?",  # first person, not a report
+    ],
+)
+def test_audit_g15_possessives_and_said_do_not_hide_an_opt_out_from_the_backstop(text: str) -> None:
+    assert composer.opt_out_stated(text)
+    proposal = run(text, offer="priced")
+    assert (proposal.status, proposal.recommended_action) == ("abstained", "opt_out_review_no_reply")
+
+
 def test_p64_review_accept_checks_whole_sentences_kind_and_key() -> None:
     trial = ClaimRecord("parent_app", "Trial access to the parent app for one campus", "available", (), "4" * 64)
     knowledge = Knowledge("offer-1", 4, "d" * 64, (trial,), ())

@@ -64,7 +64,7 @@ def _inputs(
     keys: Keyring | None, now: datetime,
 ) -> tuple[composer.Inputs, str]:  # fmt: skip
     text, state = inbox.message_text(m, item, keys, now)
-    observation = intent.views(db, org, [m.id]).get(m.id)
+    observation = intent.views(db, org, [m.id], {m.id: text}).get(m.id)
     snap = knowledge.snapshot(db, org, offer_id, now)
     inputs = composer.Inputs(str(m.id), text, state, observation, snap, m.contact_id is not None, now)
     digest = hashlib.sha256(json.dumps({

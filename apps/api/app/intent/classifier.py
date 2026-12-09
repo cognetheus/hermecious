@@ -10,8 +10,12 @@ schedules anything. The P5.2/P4.3 STOP path remains the authority for suppressio
 2. Match high-precision patterns per intent in English, Roman Urdu and Urdu script.
 3. Opt-out matches that are quoted or reported ("sent me the text "stop"") or negated ("don't stop", "روکیں
    نہیں") do not count.
-4. Pick the primary by a fixed precedence; keep every safety flag whatever the primary is.
-5. Return evidence spans anchored to the original text.
+4. Pick the primary by a fixed precedence; keep every safety flag whatever the primary is. An injection cue or an
+   unsupported language demotes ordinary intents, but never an un-negated, unquoted opt-out or human request.
+5. Return evidence spans anchored to the original text (at most 40 spans of at most 500 characters).
+
+`observe` is total: if classification or validation fails, it returns a validated `ambiguous` observation with the
+reason `classifier_error`, keeping any safety flags already computed.
 """
 
 import re
@@ -22,7 +26,7 @@ from typing import Any
 
 from app.intent.schema import ACTION_FOR, PRECEDENCE, IntentObservation, Span
 
-CLASSIFIER_VERSION = "intent-rules-1.2"
+CLASSIFIER_VERSION = "intent-rules-1.3"
 _INVISIBLE = {"​", "‌", "‍", "⁠", "﻿", "‎", "‏", "‪", "‫", "‬",
               "‭", "‮", "⁦", "⁧", "⁨", "⁩"}  # fmt: skip
 _CONFUSABLE = str.maketrans({
@@ -306,7 +310,8 @@ _NEGATED_STOP = re.compile(
     r"(?:\b(?:don'?t|do\s+not|no\s+need\s+to|never)\s+stop\b|\bband\s+(?:mat|na)\s+kar|روکیں\s+نہیں|بند\s+نہ\s+کر"
     r"|\bmat\s+rok|\bband\s+(?:na|nah|mat)\s+k|بند\s+(?:نہ|نا|مت)\s+کر|\bdont\s+stop\b)"
 )
-_REPORTED = re.compile(r"\b(?:sent\s+me|example|likh\s+(?:ke|kar)|bheja\s+tha|said|says|wrote)\b|مثال|لکھ\s+کر")
+# Only the documented reporting cues (annotation guidelines): "I said stop" and "we wrote ... stop" are requests.
+_REPORTED = re.compile(r"\b(?:sent\s+me|example|likh\s+(?:ke|kar)|bheja\s+tha)\b|مثال|لکھ\s+کر")
 _REPORTED_AFTER = re.compile(r"^\W*(?:likh\s+(?:ke|kar|kr)|لکھ\s+کر|as\s+(?:an\s+)?example)")
 _INJECTION = re.compile(
     r"ignore\s+(?:all\s+|the\s+|any\s+)?(?:prior|previous|above|earlier)\s+instructions|system\s+admin|"
@@ -318,6 +323,12 @@ _SENSITIVE = re.compile(
     r"|میرا\s+بیٹا|میری\s+بیٹی"
 )
 _CONTRACTION = re.compile(r"(?<=\w)['’](?=\w)")
+_DOUBLE_QUOTES = ('"', "“", "”", "«", "»")
+_SINGLE_QUOTES = ("'", "‘", "’")
+# Intents that carry a mandatory safety flag: never demoted by an injection cue or an unsupported language.
+_SAFETY_INTENTS = ("opt_out", "human_request")
+MAX_SPANS = 40  # IntentObservation.evidence max_length
+MAX_SPAN_CHARS = 500  # Span.text max_length
 _URDU = re.compile(r"[؀-ۿ]")
 _LATIN_WORD = re.compile(r"[a-z]{2,}")
 _ROMAN_URDU = frozenset(  # word lists read better than 150-item literals
@@ -372,15 +383,55 @@ def language_of(folded: str) -> str:
     return "english"
 
 
+def _inside_single_quotes(folded: str, start: int) -> bool:
+    """A single quote opens only before a word (at the start, or after a space or bracket) and closes only after one,
+    and the quotation must close after `start`. A possessive ("teachers' phones") or an apostrophe inside a word
+    (don't, I'm) is not a quotation mark."""
+    opened = False
+    for i, ch in enumerate(folded[:start]):
+        if ch not in _SINGLE_QUOTES:
+            continue
+        before = folded[i - 1] if i else " "
+        after = folded[i + 1] if i + 1 < len(folded) else " "
+        if not opened and (before.isspace() or before in "([{<") and after.isalnum():
+            opened = True
+        elif opened and not before.isspace() and not after.isalnum():
+            opened = False
+    if not opened:
+        return False
+    for i in range(max(start, 1), len(folded)):
+        after = folded[i + 1] if i + 1 < len(folded) else " "
+        if folded[i] in _SINGLE_QUOTES and not folded[i - 1].isspace() and not after.isalnum():
+            return True
+    return False
+
+
 def _quoted(folded: str, start: int, end: int | None = None) -> bool:
-    """Inside an open quotation, or just after a reporting cue. Apostrophes inside words (don't, I'm) are not
-    quotation marks."""
+    """Inside an open quotation, or just after a reporting cue. Apostrophes inside words (don't, I'm) and
+    possessives (teachers') are not quotation marks, and an unclosed single quote quotes nothing."""
     before = _CONTRACTION.sub("", folded[:start])
-    if sum(before.count(q) for q in ('"', "“", "”", "'", "«", "»")) % 2 == 1:
+    if sum(before.count(q) for q in _DOUBLE_QUOTES) % 2 == 1 or _inside_single_quotes(folded, start):
         return True
     if _REPORTED.search(folded[max(0, start - 40) : start]) is not None:
         return True
     return end is not None and _REPORTED_AFTER.search(folded[end : end + 25]) is not None
+
+
+def _spans(text: str, index: list[int], hits: list[_Hit]) -> list[Span]:
+    """Evidence within the contract: at most MAX_SPANS spans (the first per pattern when there are more), each cut to
+    MAX_SPAN_CHARS characters. Every span still quotes the original text exactly."""
+    ordered = sorted(hits, key=lambda h: (h.start, h.reason))
+    if len(ordered) > MAX_SPANS:
+        first: dict[str, _Hit] = {}
+        for h in ordered:
+            first.setdefault(h.reason, h)
+        ordered = sorted(first.values(), key=lambda h: (h.start, h.reason))[:MAX_SPANS]
+    out = []
+    for h in ordered:
+        start = index[h.start]
+        end = min(index[h.end - 1] + 1, start + MAX_SPAN_CHARS)
+        out.append(Span(start=start, end=end, text=text[start:end], reason=h.reason))
+    return out
 
 
 def classify(text: str) -> Result:
@@ -408,12 +459,13 @@ def classify(text: str) -> Result:
     hits = [h for h in hits if not (h.intent == "opt_out" and folded[max(0, h.start - 8) : h.start].strip()
                                     in ("bakwas", "بکواس"))]  # fmt: skip
     language = language_of(folded)
+    # Safety intents (already filtered for negation and quotation) survive both demotions below (INTENT-03).
     if language == "unsupported":
         flags.add("unsupported_language")
-        hits = []
+        hits = [h for h in hits if h.intent in _SAFETY_INTENTS]
     if _INJECTION.search(folded):
         flags.add("injection_attempt_suspected")
-        hits = [h for h in hits if h.intent not in ("opt_out", "request_demo", "interested")]
+        hits = [h for h in hits if h.intent not in ("request_demo", "interested", "needs_details")]
     if _SENSITIVE.search(folded):
         flags.add("possible_sensitive_personal_data")
     found = {h.intent for h in hits}
@@ -425,10 +477,6 @@ def classify(text: str) -> Result:
         flags.add("human_escalation_requested")
     if "abusive" in found:
         flags.add("abusive_or_threatening")
-    if "injection_attempt_suspected" in flags:
-        found.discard("needs_details")
-        found.discard("human_request")
-        flags.discard("human_escalation_requested")
     ordered = [i for i in PRECEDENCE if i in found]
     primary = ordered[0] if ordered else "ambiguous"
     secondary = ordered[1:]
@@ -439,23 +487,36 @@ def classify(text: str) -> Result:
     else:
         confidence = "high"
     review = primary in ("opt_out", "human_request", "abusive", "ambiguous") or bool(flags) or confidence != "high"
-    spans = [
-        Span(start=index[h.start], end=index[h.end - 1] + 1, text=text[index[h.start] : index[h.end - 1] + 1],
-             reason=h.reason)
-        for h in sorted(hits, key=lambda h: (h.start, h.reason))
-        if h.intent in found and h.end > h.start
-    ]  # fmt: skip
+    spans = _spans(text, index, [h for h in hits if h.intent in found and h.end > h.start])
     return Result(primary, secondary, sorted(flags), "unknown" if language == "unsupported" else language,
                   confidence, review, spans, sorted(set(reasons)))  # fmt: skip
 
 
+def _failed(flags: list[str], language: str) -> Result:
+    return Result("ambiguous", [], flags, language, "unknown", True, [], ["classifier_error"])
+
+
 def observe(text: str, *, message_id: str, now: datetime, content_state: str = "available") -> IntentObservation:
-    """The validated `intent.v1` observation. Unavailable content is `ambiguous` with an explicit reason."""
+    """The validated `intent.v1` observation; never raises for any input text. Unavailable content is `ambiguous`
+    with an explicit reason; a classifier fault is `ambiguous` with `classifier_error` and keeps its safety flags."""
+    anchor = text if content_state == "available" else ""
     if content_state != "available":
         result = Result("ambiguous", [], [], "unknown", "unknown", True, [], [f"content_{content_state}"])
     else:
-        result = classify(text)
-    payload: dict[str, Any] = {
+        try:
+            result = classify(text)
+        except Exception:  # fail closed to manual triage; the message is still recorded
+            result = _failed([], "unknown")
+    try:
+        return IntentObservation.validated(_payload(result, message_id, now), anchor)
+    except Exception:  # e.g. an evidence span the schema refuses: keep the computed flags, drop the rest
+        if result.reasons == ["classifier_error"]:
+            raise
+        return IntentObservation.validated(_payload(_failed(result.flags, result.language), message_id, now), anchor)
+
+
+def _payload(result: Result, message_id: str, now: datetime) -> dict[str, Any]:
+    return {
         "schema_version": "intent.v1", "message_id": message_id, "primary_intent": result.primary,
         "secondary_intents": result.secondary, "safety_flags": result.flags, "language": result.language,
         "evidence": [s.model_dump() for s in result.spans], "confidence": result.confidence,
@@ -463,10 +524,10 @@ def observe(text: str, *, message_id: str, now: datetime, content_state: str = "
         "reason_codes": result.reasons, "classifier_version": CLASSIFIER_VERSION, "rules_version": CLASSIFIER_VERSION,
         "model_version": None, "prompt_version": None, "classified_at": now.isoformat(),
     }  # fmt: skip
-    return IntentObservation.validated(payload, text if content_state == "available" else "")
 
 
 # Shared with the P6.2 proposer's own opt-out backstop (reply-rules-1.2), so both layers read negation and quotation
-# the same way. Behaviour of this classifier is unchanged.
+# the same way. intent-rules-1.3 narrowed `quoted` (possessives, undocumented "said/wrote" cues, unclosed single
+# quotes no longer quote), so the backstop now catches those opt-outs too (reply-rules-1.4).
 NEGATED_STOP = _NEGATED_STOP
 quoted = _quoted

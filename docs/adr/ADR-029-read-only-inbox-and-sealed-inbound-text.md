@@ -66,3 +66,10 @@ Numbers are shown masked. A raw number never leaves the server. Nothing is creat
 - **Rollback:** unset the key, and text stops being stored from that point. Migration 0023 drops only the derived thread table.
 - **Old messages:** text received before a key existed can never be recovered.
 - **Key rotation:** a rotated-out key makes old text unreadable, which is shown as such. Contact-key rotation would split one sender's threads by key id; that is accepted until a re-keying job exists.
+
+## Amendment (proposed, awaiting owner): derived copies and when the purge runs (audit G15)
+
+This note describes current code. It does not change this ADR's status.
+
+- **P6.1 intent evidence.** From `intent-rules-1.3`, `intent_observations.result_json` stores evidence as offsets and pattern reasons only, never message text. The timeline quotes evidence from the unsealed message only while that text is `available`. Rows written by `intent-rules-1.0`–`1.2` still contain quoted fragments. They are no longer served, but they stay in the append-only table until the owner decides on a scrub (see ADR-031, audit G15 amendment).
+- **When the purge runs.** Expired text is never served: `message_text` reports `expired` once the message is older than 90 days. The ciphertext itself is removed only when the P5.2 processor handles an item for the same connection, or when the owner runs a rebuild. On a quiet connection, expired ciphertext can therefore stay stored past 90 days. A periodic retention sweep would need a scheduled job; whether to add one is an owner decision.

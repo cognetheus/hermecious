@@ -32,7 +32,9 @@ from app.replies.schema import MAX_REPLY_CHARS, SCHEMA_VERSION, InvalidProposal,
 # Urdu and Roman Urdu migration and deadline questions are named as missing claims. 1.3 (P6.4 run 3): the own
 # injection check reads Urdu and Roman Urdu forms of P6.1's guideline examples; an own sensitive-data
 # check (an identifier word with a number, or a phone-length digit run) abstains even when P6.1 misses the flag.
-COMPOSER_VERSION = "reply-rules-1.3"
+# 1.4 (audit G15): P6.1's shared `quoted` no longer treats a possessive apostrophe, "said"/"wrote" or an unclosed
+# single quote as a quotation, so the own opt-out check abstains on those opt-outs too. Code unchanged here.
+COMPOSER_VERSION = "reply-rules-1.4"
 POLICY_VERSION = "reply-policy-1.0"
 SIGNOFF = "— CoderzHunt team"
 

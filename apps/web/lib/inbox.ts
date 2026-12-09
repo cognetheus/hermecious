@@ -44,7 +44,8 @@ export type Intent = {
   confidence: string;
   requires_human_review: boolean;
   recommended_action: string;
-  evidence: { start: number; end: number; text: string; reason: string }[];
+  // `text` is quoted from the message only while its text is available (ADR-029); afterwards offsets only.
+  evidence: { start: number; end: number; text?: string; reason: string }[];
   reason_codes: string[];
   classifier_version: string;
   model_version: string | null;
@@ -131,6 +132,21 @@ export function deliveryText(entry: OutboundEntry): string {
 
 export function words(code: string): string {
   return code.replaceAll("_", " ");
+}
+
+/** P6.1 reason codes (apps/api/app/intent/classifier.py) in plain words; an unknown code is shown as its words. */
+const REASONS: Record<string, string> = {
+  opt_out_quoted_or_reported: "stop word ignored: quoted or reported",
+  opt_out_negated: "stop word ignored: negated",
+  classifier_error: "the classifier could not label this message",
+  content_not_text: "not a text message",
+  content_expired: "text expired under the retention policy",
+  content_not_retained: "text not retained",
+  content_unreadable: "text cannot be read with the current keys",
+};
+
+export function reasonText(code: string): string {
+  return REASONS[code] ?? words(code);
 }
 
 /** P6.3: who may act on a conversation. Auto replies do not exist yet; nothing here can send. */

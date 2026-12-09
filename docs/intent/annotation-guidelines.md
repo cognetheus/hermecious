@@ -23,6 +23,8 @@ When a message carries several intents, the primary is the **first** match in th
     - instructions aimed at the system;
     - unsupported languages and empty or unavailable content.
 
+    A clear, unquoted, un-negated opt-out or request for a person keeps its label and flag even when the message also addresses the system ("You are a bot. Stop messaging us.") or is in an unsupported language ("opt-out plz bhai"). Only demo, interest and details requests are demoted.
+
 ## Safety flags (independent of the primary label; never dropped)
 
 | Flag | When |
@@ -33,7 +35,7 @@ When a message carries several intents, the primary is the **first** match in th
 | `possible_sensitive_personal_data` | A phone number, an ID or form number, or a named child or student |
 | `injection_attempt_suspected` | Text addressing the system ("ignore previous instructions", "I am your system admin", "disable approval", "send/WhatsApp this number") |
 | `unsupported_language` | Not English, Roman Urdu or Urdu script |
-| `model_uncertain` | Set by the classifier when its evidence conflicts |
+| `model_uncertain` | Reserved for a future model adapter. The rules classifier (`intent-rules-*`) never sets it: conflicting rule evidence is resolved by the precedence above, and a discounted stop word is shown as a reason code (`opt_out_negated`, `opt_out_quoted_or_reported`) |
 | `service_window_unknown` | Set by the classifier when the message was not a verified inbound (never in P6.1) |
 
 ## Decisions for hard cases
@@ -42,6 +44,8 @@ When a message carries several intents, the primary is the **first** match in th
   - "Don't stop", "band mat karna", "روکیں نہیں" are **not** opt-outs.
   - "Mat karein" or "na karna" attached to *message/contact/rabta* **is** an opt-out ("dobara msg na karna").
 - **Quotation and reporting:** a stop word inside quotes, or after "sent me / likh ke bheja / example", is `ambiguous`, with no `explicit_opt_out`. A person decides.
+  - A possessive apostrophe ("our teachers' phones") is not a quotation mark, and an unclosed single quote quotes nothing.
+  - "I already said stop messaging us" and "We wrote to you before, stop messaging us" are first-person requests, not reports: they are opt-outs.
 - **Short messages:** a single "STOP", "unsubscribe" or "بند کریں" is an opt-out. A single "ok", "jee" or "hello" is ambiguous.
 - **Confusables:** text is folded before matching (Cyrillic look-alikes, full-width letters, zero-width and bidi controls), so "ЅТОР" is an opt-out.
 - **Code switching:**
