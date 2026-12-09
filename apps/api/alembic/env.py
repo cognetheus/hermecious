@@ -28,6 +28,7 @@ engine = create_engine(
     sqlalchemy_url(str(settings.database_url)),
     poolclass=pool.NullPool,
     connect_args={"connect_timeout": 5},
+    hide_parameters=True,  # data migrations bind row values; keep them out of error output
 )
 with engine.connect() as connection:
     context.configure(connection=connection, target_metadata=Base.metadata, transaction_per_migration=True)
