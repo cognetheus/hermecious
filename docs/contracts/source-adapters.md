@@ -132,7 +132,7 @@ Raw provider text (for example `raw_page_text`) and free-form `notes` are never 
 | `POST /api/v1/discovery/seed-imports` | owner, CSRF | `{source_label, permission_declaration (20–1000), csv_text}`. 201, or 200 with `replayed: true` for identical bytes. 400 `VALIDATION_ERROR` for header, size, rows or encoding problems. Rejected rows are reported by row number only |
 | `GET /api/v1/discovery/candidates` | any role | Organization-scoped; `limit` ≤50; `provider` and `status` filters; keyset `cursor`. Each item has `verification: unverified`, `origin`, `attribution`, `expires_at`, `expired` and `source_url` (the provenance URL, if any) |
 
-There is **no HTTP route that starts a live run or accepts a URL**.
+No HTTP route accepts a URL, a free-form query or a bounding box. In P2.2 no HTTP route starts a run; since P2.4, `POST /api/v1/discovery/runs` starts a bounded run for a **provider id** that the server resolves to a reviewed descriptor and its configured area (a live OSM run only after the owner's ADR-013 activation; see the P2.4 section below).
 
 ## Running it
 
@@ -172,7 +172,7 @@ The fixture refuses outside `development`/`test`. The live provider refuses with
 - 429/503 responses become typed transient errors carrying a bounded Retry-After.
 
 **Who may use it**
-- Within `app/discovery`, only `osm.py` may import it (static test); the CLI and worker build it through `osm.adapter_from_settings`.
+- Within `app/discovery`, only `osm.py` may import it (static test in `test_discovery.py`); the CLI and worker build it through `osm.adapter_from_settings`.
 - Every discovery test runs under a socket egress guard.
 
 ## Adding another provider
@@ -190,10 +190,13 @@ Keep every rule above.
 | Route | Roles | Behaviour |
 |---|---|---|
 | `GET /api/v1/discovery/sources` | any | Only providers that pass policy now, with the server-bound area, rights, attribution and budget ceilings |
-| `POST /api/v1/discovery/runs` | owner, operator (CSRF) | `{provider, budget:{max_candidates≤30, max_search_pages≤5, max_fetches≤20, max_seconds≤45}, idempotency_key}`. 202 plus the run. Run, `discovery.run` v1 job and outbox event are committed atomically. A replay returns `replayed: true`; a changed request gives 409; an unavailable source gives 400 with nothing written |
-| `GET /api/v1/discovery/runs[?cursor]` and `GET /api/v1/discovery/runs/{id}` | any | Status, counts, `truncated`, partial or error reason, usage, review tally, job status and `exhaustive: false` |
+| `GET /api/v1/discovery/seed-imports` | any | The organization's operator CSV imports (newest 50) for the new-run picker ([ADR-025](../adr/ADR-025-lease-heartbeat-and-seed-review-runs.md) §2) |
+| `POST /api/v1/discovery/runs` | owner, operator (CSRF) | `{provider, budget:{max_candidates≤30, max_search_pages≤5, max_fetches≤20, max_seconds≤45, seed_import_id?}, idempotency_key}`. `seed_import_id` is required for, and only for, `operator_seed_csv` (400 otherwise; another organization's import is 404). 202 plus the run. Run, `discovery.run` v1 job and outbox event are committed atomically. A replay returns `replayed: true`; a changed request gives 409; an unavailable source gives 400 with nothing written. A `running` run of the organization whose job can no longer run (dead-lettered) is failed with `worker_lost` in the same transaction |
+| `GET /api/v1/discovery/runs[?cursor&status&provider]` and `GET /api/v1/discovery/runs/{id}` | any | Status, counts, `truncated`, partial or error reason, usage, review tally, job status, requester (`created_by`, `created_by_name`) and `exhaustive: false`. The list filters by `status` and `provider` (an unknown status or a malformed provider id gives 422) |
 | `GET /api/v1/discovery/runs/{id}/candidates` | any | ≤30 listings with provenance, rights, expiry, attribution, `unknowns`, P2.3 `matches` and review state |
 | `POST /api/v1/discovery/runs/{id}/cancel` | owner, operator (CSRF) | Idempotent and cooperative |
 | `POST /api/v1/discovery/runs/{id}/candidates/{candidate_id}/decision` | owner, operator (CSRF) | `{action: accept_new\|attach_existing\|reject\|defer, expected_version, idempotency_key, reason, existing_account_id?}`. See ADR-015 §6 |
 
-**Run statuses:** `pending → running → completed | partial | failed | cancelled`, plus `pending → cancelled`. Terminal states are never rewritten.
+**Run statuses:** `pending → running → completed | partial | failed | cancelled`, plus `pending → cancelled`. Terminal states are never rewritten. A run whose cancellation committed while it ran never ends `completed` (seed review runs included).
+
+**Reviewability:** a run's listings are linked to it in the same transaction as the P2.3 resolver's suggestions, so a listing is never reviewable before its same-campus check. A listing rejected in an earlier review whose content is unchanged is not linked to later runs, and `accept_new`/`attach_existing` refuse it (409) wherever it is still shown; a revised listing reopens as `unreviewed`.

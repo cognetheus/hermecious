@@ -30,6 +30,7 @@ from app.persistence.db import DbSession
 router = APIRouter(prefix="/api/v1/discovery", tags=["discovery"], dependencies=[Depends(authorize_request)])
 NO_STORE = {"Cache-Control": "no-store"}
 ORIGIN = {"operator_seed_csv": "operator_seeded", "osm_overpass_schools": "map_listing"}
+RunStatus = Literal["pending", "running", "completed", "partial", "failed", "cancelled"]
 
 
 class SeedImportBody(BaseModel):
@@ -214,8 +215,11 @@ def list_runs(
     db: DbSession,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     cursor: Annotated[str | None, Query(max_length=200)] = None,
+    status: RunStatus | None = None,
+    provider: Annotated[str | None, Query(pattern=r"^[a-z0-9_]{1,64}$")] = None,
 ) -> JSONResponse:
-    rows = runs.list_runs(db, actor.organization_id, limit, _parse_cursor(cursor) if cursor else None)
+    rows = runs.list_runs(db, actor.organization_id, limit, _parse_cursor(cursor) if cursor else None,
+                          status=status, provider=provider)  # fmt: skip
     page = rows[:limit]
     next_cursor = (
         base64.urlsafe_b64encode(f"{page[-1].created_at.isoformat()}|{page[-1].id}".encode()).decode()

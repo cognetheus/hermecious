@@ -37,7 +37,7 @@ from app.core.clock import Clock, FixedClock
 from app.core.errors import Conflict, InvalidRequest, NotFound
 from app.core.request_context import current_request_id
 from app.core.settings import Settings, load_settings
-from app.discovery import osm, registry, seed_import
+from app.discovery import osm, registry, rights, seed_import
 from app.discovery.contracts import Operation, SourceAdapter, SourceDescriptor, SourceQuery
 from app.discovery.fixture import FixtureLahoreSchoolsAdapter
 from app.discovery.models import (
@@ -139,7 +139,9 @@ def _lock_run(db: Session, org: uuid.UUID, run_id: uuid.UUID) -> DiscoveryRun | 
     return db.scalar(
         select(DiscoveryRun)
         .where(DiscoveryRun.organization_id == org, DiscoveryRun.id == run_id)
-        .with_for_update()
+        # NO KEY UPDATE: serializes run writers, but never waits on the worker's open transaction, whose new run
+        # listings hold a foreign-key share lock on this row until the identity resolver commits them.
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)  # sessions keep objects after commit: never read a stale run
     )
 
@@ -168,6 +170,7 @@ def create_run(
     if prior is not None:
         return prior, False
     now = clock.now()
+    _reconcile_orphans(db, org, now)
     option = next((o for o in _options(settings) if o.provider == provider), None)
     if option is None:
         raise InvalidRequest("unknown_provider")
@@ -218,6 +221,18 @@ def create_run(
             raise Conflict("concurrent run request did not commit; retry") from None
         return prior, False
     return run, True
+
+
+def _reconcile_orphans(db: Session, org: uuid.UUID, now: datetime) -> None:
+    """A `running` run whose job was dead-lettered (its worker died on the last attempt) can never finish: fail it
+    (`worker_lost`) in the requester's transaction instead of leaving it `running` forever."""
+    for run in db.scalars(
+        select(DiscoveryRun)
+        .where(DiscoveryRun.organization_id == org, DiscoveryRun.status == "running")
+        .with_for_update(key_share=True, skip_locked=True)  # a live worker holding its run is not orphaned
+    ):
+        if job_service.worker_gone(db, org, run.job_id):
+            _finish(run, "failed", now, error_code="worker_lost")
 
 
 def cancel_run(db: Session, *, actor: Actor, clock: Clock, run_id: uuid.UUID) -> DiscoveryRun:
@@ -342,6 +357,7 @@ def _execute(db: Session, ctx: job_registry.JobContext, run_id: uuid.UUID) -> di
                 DiscoveryCandidate.organization_id == org,
                 DiscoveryCandidate.provider == run.provider,
                 DiscoveryCandidate.external_key.in_(keys),
+                DiscoveryCandidate.status != "rejected",  # unchanged content stays rejected (as in seed runs)
             )
         )
     }
@@ -362,7 +378,8 @@ def _execute(db: Session, ctx: job_registry.JobContext, run_id: uuid.UUID) -> di
             )  # fmt: skip
             .on_conflict_do_nothing(index_elements=["organization_id", "run_id", "candidate_id"])
         )
-    db.commit()
+    # No commit here: the run's listings become reviewable only in the resolver's transaction, together with their
+    # same-campus suggestions, so a crash in between can never leave a listing admissible without identity checks.
     resolution = resolution_service.run_resolution(db, actor=actor, clock=clock)
 
     run = _lock_or_fail(db, org, run_id)
@@ -415,37 +432,8 @@ class ReviewResult:
 
 
 def _rights_refusal(db: Session, candidate: DiscoveryCandidate, now: datetime, environment: str) -> str | None:
-    """Admission needs evidence that is still permitted at review time."""
-    if candidate.expires_at is not None and candidate.expires_at <= now:
-        return "candidate_rights_expired"
-    if candidate.source_record_id is not None:
-        source = db.scalar(
-            select(SourceRecord).where(
-                SourceRecord.organization_id == candidate.organization_id, SourceRecord.id == candidate.source_record_id
-            )
-        )
-        if source is None or (source.expires_at is not None and source.expires_at <= now):
-            return "source_rights_expired"
-        try:
-            policy.check_storage(source.provider, source.permitted_storage_class, None, source.external_key)
-        except policy.RightsViolation:
-            return "source_rights_not_permitted"
-    if candidate.provider == registry.FIXTURE_PROVIDER:
-        try:
-            registry.check_descriptor(registry.DESCRIPTORS[registry.FIXTURE_PROVIDER], environment, now=now)
-        except registry.SourcePolicyError as exc:
-            return exc.reason
-    if candidate.provider == seed_import.PROVIDER:
-        try:
-            registry.check_descriptor(seed_import.DESCRIPTOR, environment, now=now)
-        except registry.SourcePolicyError as exc:
-            return exc.reason
-    if candidate.provider == osm.PROVIDER:  # the owner may have disabled OSM or its rights review may have lapsed
-        try:
-            registry.check_descriptor(osm.descriptor_from_settings(SETTINGS()), environment, now=now)
-        except registry.SourcePolicyError as exc:
-            return exc.reason
-    return None
+    """Admission needs evidence that is still permitted at review time (same rule as a P2.3 confirmed link)."""
+    return rights.association_refusal(db, candidate, now, environment, SETTINGS())
 
 
 def _confirmed_twin(db: Session, org: uuid.UUID, candidate_id: uuid.UUID) -> tuple[uuid.UUID, uuid.UUID] | None:
@@ -591,6 +579,8 @@ def review_candidate(
             raise Conflict(f"cannot {action} a candidate that is {row.display_status}")
         next_status = REVIEW_TRANSITIONS[action][row.display_status]
     if action in ("accept_new", "attach_existing"):  # also when converging: never mark expired evidence admitted
+        if candidate.status == "rejected":  # rejected in another run; only revised source content reopens it
+            raise Conflict("cannot admit: this listing was rejected in an earlier review and its content is unchanged")
         refusal = _rights_refusal(db, candidate, now, environment)
         if refusal is not None:
             raise Conflict(f"cannot admit: {refusal}; a new permitted observation is required")
@@ -618,8 +608,10 @@ def review_candidate(
         account_id = target
         candidate.status, candidate.updated_at = "admitted", now
     elif action == "reject":
-        if link is not None:
+        if link is not None and link.suggestion_id is not None:
             raise Conflict("this candidate is linked to an account; undo the link in identity review first")
+        if link is not None:  # admitted as a new account: no correction path exists yet (ADR-015 amendment)
+            raise Conflict("this candidate was admitted as an account; a reviewed admission cannot be reversed here")
         candidate.status, candidate.updated_at = "rejected", now
 
     prior_status = row.display_status
@@ -679,13 +671,19 @@ def _execute_seed_review(
                     position=position, display_status="pending", version=1, created_at=ctx.now)
             .on_conflict_do_nothing(index_elements=["organization_id", "run_id", "candidate_id"])
         )  # fmt: skip
-    db.commit()
-    resolution = resolution_service.run_resolution(db, actor=actor, clock=clock)
+    resolution = resolution_service.run_resolution(db, actor=actor, clock=clock)  # commits links with suggestions
     run = _lock_or_fail(db, org, run_id)
     if run.status != "running":
         return {"run_id": str(run_id), "run_status": run.status, "skipped": True}
     shown = min(len(staged), limit)
     truncated = len(staged) > limit
+    if run.requested_cancel_at is not None:  # never `completed` after a committed cancellation
+        return _finish(
+            run, "cancelled", ctx.now, examined_count=shown, staged_count=0, rejected_count=0, displayed_count=shown,
+            truncated=truncated, stop_reason="cancelled", partial_reason="cancelled",
+            usage_json={"identity_pairs_considered": resolution.pairs_considered,
+                        "identity_suggestions_created": resolution.created},
+        )  # fmt: skip
     return _finish(
         run, "completed", ctx.now, examined_count=shown, staged_count=0, rejected_count=0, displayed_count=shown,
         truncated=truncated, stop_reason="candidate_cap" if truncated else "completed",
@@ -751,6 +749,11 @@ def run_view(db: Session, run: DiscoveryRun) -> dict[str, Any]:
     }
     job_status = db.scalar(text("SELECT status FROM jobs WHERE organization_id = :org AND id = :id"),
                            {"org": run.organization_id, "id": run.job_id}) if run.job_id else None  # fmt: skip
+    requester = db.execute(
+        select(User.display_name, User.email_canonical).where(
+            User.organization_id == run.organization_id, User.id == run.created_by
+        )
+    ).first()
     return {
         "id": str(run.id), "status": run.status, "version": run.version, "provider": run.provider,
         "synthetic": run.provider == registry.FIXTURE_PROVIDER, "area_label": run.area_label, "city": run.city,
@@ -762,6 +765,7 @@ def run_view(db: Session, run: DiscoveryRun) -> dict[str, Any]:
         "review_counts": {s: int(counts.get(s, 0)) for s in ("pending", "accepted", "rejected", "deferred")},
         "job_id": str(run.job_id) if run.job_id else None, "job_status": job_status,
         "cancel_requested": run.requested_cancel_at is not None, "created_by": str(run.created_by),
+        "created_by_name": (requester[0] or requester[1]) if requester is not None else None,
         "created_at": _iso(run.created_at), "started_at": _iso(run.started_at), "finished_at": _iso(run.finished_at),
         "exhaustive": False,  # a bounded run is never a complete list of Lahore schools
     }  # fmt: skip
@@ -853,13 +857,20 @@ def run_candidates_view(db: Session, run: DiscoveryRun, now: datetime) -> list[d
     return out
 
 
-def list_runs(db: Session, org: uuid.UUID, limit: int, cursor: tuple[datetime, uuid.UUID] | None) -> list[DiscoveryRun]:
+def list_runs(
+    db: Session, org: uuid.UUID, limit: int, cursor: tuple[datetime, uuid.UUID] | None, *,
+    status: str | None = None, provider: str | None = None,
+) -> list[DiscoveryRun]:  # fmt: skip
     query = (
         select(DiscoveryRun)
         .where(DiscoveryRun.organization_id == org)
         .order_by(DiscoveryRun.created_at.desc(), DiscoveryRun.id.desc())
         .limit(limit + 1)
     )
+    if status is not None:
+        query = query.where(DiscoveryRun.status == status)
+    if provider is not None:
+        query = query.where(DiscoveryRun.provider == provider)
     if cursor is not None:
         created, ident = cursor
         query = query.where(

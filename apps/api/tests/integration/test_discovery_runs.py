@@ -13,12 +13,13 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
-from app.accounts.models import Account, AccountAlias, AccountFact, ActionAudit
+from app.accounts.models import Account, AccountAlias, AccountFact, ActionAudit, SourceRecord
 from app.auth.models import Role, User
 from app.auth.service import Actor
 from app.core.clock import FixedClock
+from app.core.errors import Conflict
 from app.core.settings import Settings
 from app.discovery import osm, runs
 from app.discovery.models import DiscoveryCandidate, DiscoveryReviewDecision, DiscoveryRun, DiscoveryRunCandidate
@@ -27,6 +28,7 @@ from app.jobs import registry as job_registry
 from app.jobs import runner
 from app.jobs.models import Job, OutboxEvent
 from app.main import close_app, create_app
+from app.resolution import service as resolution_service
 from app.resolution.models import CandidateAccountLink
 from tests.integration.auth_helpers import add_organization, add_user, db, logged_in, mutation_headers
 from tests.integration.test_discovery_live import BBOX, GOOD, FakeHttp, element, overpass, reviewed
@@ -605,3 +607,190 @@ def test_seed_review_run_makes_operator_csv_rows_reviewable_and_admittable(
     admitted = decide(client, operator, run_id, items[0], "accept_new")
     assert admitted.status_code == 200, admitted.text
     assert count(app, Account) == 1
+
+
+# --- Audit follow-ups (G08: F067-F071, F076) ------------------------------------------------------------------
+
+
+def _review(app: FastAPI, run_id: str, item: dict[str, Any], action: Any, **extra: Any) -> runs.ReviewResult:
+    with db(app) as session:
+        op = session.scalar(select(User).where(User.role == Role.OPERATOR))
+        assert op is not None
+        actor = Actor(user_id=op.id, organization_id=op.organization_id, role=Role.OPERATOR,
+                      session_id=uuid.uuid4(), verifier="")  # fmt: skip
+        return runs.review_candidate(
+            session, actor=actor, clock=app.state.clock, environment="test", run_id=uuid.UUID(run_id),
+            candidate_id=uuid.UUID(item["candidate_id"]), action=action, expected_version=item["version"],
+            idempotency_key=key(), reason=REASON, **extra,
+        )  # fmt: skip
+
+
+def test_audit_rejected_listing_is_not_reopened_by_a_later_run(app: FastAPI, client: TestClient, operator: str) -> None:
+    first_run, first = completed_fixture_run(app, client, operator)
+    second_run, second = completed_fixture_run(app, client, operator)  # same listings, pending in both runs
+    target = first[0]
+    assert decide(client, operator, first_run, target, "reject").status_code == 200
+    twin = next(i for i in second if i["candidate_id"] == target["candidate_id"])
+    assert twin["review_status"] == "pending"
+    refused = decide(client, operator, second_run, twin, "accept_new")
+    assert refused.status_code == 409 and "rejected in an earlier review" in refused.json()["error"]["message"]
+    with pytest.raises(Conflict, match="rejected in an earlier review"):  # the identity-linked path is refused too
+        _review(app, second_run, twin, "attach_existing", existing_account_id=uuid.uuid4())
+    assert count(app, Account) == 0 and count(app, CandidateAccountLink) == 0
+
+    third_run, third = completed_fixture_run(app, client, operator)
+    assert target["candidate_id"] not in {i["candidate_id"] for i in third}  # unchanged content stays rejected
+    assert len(third) == len(first) - 1
+    assert client.get(f"/api/v1/discovery/runs/{third_run}").json()["displayed_count"] == len(third)
+
+
+def test_audit_listings_become_reviewable_only_with_their_identity_suggestions(
+    app: FastAPI, client: TestClient, operator: str, monkeypatch: pytest.MonkeyPatch, clock: FixedClock,
+    app_settings: Settings,
+) -> None:  # fmt: skip
+    def crash(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("worker died between linking and identity resolution")
+
+    monkeypatch.setattr(resolution_service, "run_resolution", crash)
+    created = start(client, operator)
+    run_id = created.json()["id"]
+    assert [o.status for o in worker(app).run_once()] == ["retry_wait"]
+    assert client.get(f"/api/v1/discovery/runs/{run_id}/candidates").json()["items"] == []
+    assert count(app, DiscoveryRunCandidate) == 0  # nothing admissible without a same-campus check
+    with db(app) as session:
+        candidate = session.scalar(select(DiscoveryCandidate))
+        assert candidate is not None  # staged by the runner, but not linked to the run
+    refused = decide(client, operator, run_id, {"candidate_id": str(candidate.id), "version": 1}, "accept_new")
+    assert refused.status_code == 404 and count(app, Account) == 0
+
+    monkeypatch.undo()
+    monkeypatch.setattr(runs, "SETTINGS", lambda: app_settings)
+    clock.advance(timedelta(minutes=10))
+    assert [o.status for o in worker(app).run_once()] == ["succeeded"]
+    run = client.get(f"/api/v1/discovery/runs/{run_id}").json()
+    assert (run["status"], run["displayed_count"]) == ("completed", 4)
+
+
+def test_audit_worker_lost_last_attempt_error_and_inactive_requester_finish_the_run(
+    app: FastAPI, client: TestClient, operator: str, monkeypatch: pytest.MonkeyPatch, app_settings: Settings
+) -> None:
+    stuck = start(client, operator).json()["id"]
+    with db(app) as session:  # its worker died on the last attempt: the runner dead-lettered the job
+        session.execute(text("UPDATE discovery_runs SET status = 'running', started_at = now() WHERE id = :r"),
+                        {"r": stuck})  # fmt: skip
+        session.execute(text("UPDATE jobs SET status = 'dead', finished_at = now(), last_error_class = 'lease_expired'"
+                             " WHERE id = (SELECT job_id FROM discovery_runs WHERE id = :r)"),
+                        {"r": stuck})  # fmt: skip
+        session.commit()
+    seen = client.get(f"/api/v1/discovery/runs/{stuck}").json()
+    assert (seen["status"], seen["job_status"]) == ("running", "dead")
+    fresh = start(client, operator)
+    assert fresh.status_code == 202, fresh.text
+    orphan = client.get(f"/api/v1/discovery/runs/{stuck}").json()
+    assert (orphan["status"], orphan["error_code"]) == ("failed", "worker_lost") and orphan["finished_at"]
+
+    def broken(*_: Any) -> Any:
+        raise RuntimeError("adapter crashed")
+
+    monkeypatch.setattr(runs, "build_adapter", broken)
+    with db(app) as session:  # the next claim is the job's last attempt
+        session.execute(text("UPDATE jobs SET attempts = max_attempts - 1 WHERE id = :j"),
+                        {"j": fresh.json()["job_id"]})  # fmt: skip
+        session.commit()
+    assert [o.status for o in worker(app).run_once()] == ["succeeded"]
+    failed = client.get(f"/api/v1/discovery/runs/{fresh.json()['id']}").json()
+    assert (failed["status"], failed["error_code"]) == ("failed", "worker_error")
+
+    monkeypatch.undo()
+    monkeypatch.setattr(runs, "SETTINGS", lambda: app_settings)
+    queued = start(client, operator).json()["id"]
+    with db(app) as session:
+        session.execute(text("UPDATE users SET active = false WHERE email_canonical = 'operator@runs.example'"))
+        session.commit()
+    assert [o.status for o in worker(app).run_once()] == ["succeeded"]
+    with db(app) as session:
+        run = session.get(DiscoveryRun, uuid.UUID(queued))
+        assert run is not None and (run.status, run.error_code) == ("failed", "requester_not_permitted")
+    assert count(app, DiscoveryRunCandidate) == 0 and count(app, Account) == 0
+
+
+def test_audit_reviewed_attach_admits_the_listing_to_the_confirmed_account(
+    app: FastAPI, client: TestClient, operator: str
+) -> None:
+    run_id, items = completed_fixture_run(app, client, operator)
+    target = items[0]
+    body = {"canonical_name": target["display_name"], "locality": target["locality"]}
+    existing = client.post("/api/v1/accounts", json=body, headers=mutation_headers(operator)).json()["id"]
+    assert client.post("/api/v1/identity/resolve", headers=mutation_headers(operator)).status_code == 200
+    listed = client.get("/api/v1/identity/suggestions").json()["items"]
+    (match,) = [s for s in listed if s["right_kind"] == "account" and s["left"]["id"] == target["candidate_id"]]
+    assert match["right"]["id"] == existing
+    blocked = decide(client, operator, run_id, target, "accept_new")  # the open match must be decided first
+    assert blocked.status_code == 409
+    confirmed = client.post(
+        f"/api/v1/identity/suggestions/{match['id']}/decisions",
+        json={"command_id": str(uuid.uuid4()), "action": "confirm_same_campus", "expected_version": match["version"],
+              "reason": "Same campus: the account was typed from this listing"},
+        headers=mutation_headers(operator),
+    )  # fmt: skip
+    assert confirmed.status_code == 200, confirmed.text
+    sources_before = count(app, SourceRecord)
+
+    attached = decide(client, operator, run_id, target, "attach_existing", existing_account_id=existing)
+    assert attached.status_code == 200, attached.text
+    assert (attached.json()["review_status"], attached.json()["account_id"]) == ("accepted", existing)
+    assert count(app, Account) == 1 and count(app, SourceRecord) == sources_before
+    with db(app) as session:
+        candidate = session.get(DiscoveryCandidate, uuid.UUID(target["candidate_id"]))
+        link = session.scalar(select(CandidateAccountLink))
+        decision = session.scalar(select(DiscoveryReviewDecision))
+        row = session.scalar(select(DiscoveryRunCandidate).where(
+            DiscoveryRunCandidate.candidate_id == uuid.UUID(target["candidate_id"])))  # fmt: skip
+    assert candidate is not None and candidate.status == "admitted" and candidate.source_record_id is not None
+    assert link is not None and str(link.account_id) == existing and link.unlinked_at is None
+    assert str(link.suggestion_id) == match["id"]  # the reviewed P2.3 link is kept, not replaced
+    assert decision is not None and (decision.action, str(decision.account_id)) == ("attach_existing", existing)
+    assert row is not None and str(row.account_id) == existing
+
+
+def test_audit_seed_review_run_honours_a_cancellation_committed_during_resolution(
+    app: FastAPI, client: TestClient, operator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = TestClient(app, raise_server_exceptions=False)
+    csrf = logged_in(owner, "owner@runs.example")
+    imported = owner.post(
+        "/api/v1/discovery/seed-imports",
+        json={"source_label": "Owner directory", "csv_text": SEED_CSV,
+              "permission_declaration": "Typed by our own staff from a printed directory we own; internal use."},
+        headers=mutation_headers(csrf),
+    )  # fmt: skip
+    created = start(client, operator, provider="operator_seed_csv", seed_import_id=imported.json()["import_id"])
+    run_id = created.json()["id"]
+    real = resolution_service.run_resolution
+
+    def cancelled_meanwhile(db_session: Any, **kwargs: Any) -> Any:
+        cancel = client.post(f"/api/v1/discovery/runs/{run_id}/cancel", headers=mutation_headers(operator))
+        assert cancel.status_code == 200 and cancel.json()["cancel_requested"] is True
+        return real(db_session, **kwargs)
+
+    monkeypatch.setattr(resolution_service, "run_resolution", cancelled_meanwhile)
+    assert [o.status for o in worker(app).run_once()] == ["succeeded"]
+    run = client.get(f"/api/v1/discovery/runs/{run_id}").json()
+    assert (run["status"], run["stop_reason"], run["cancel_requested"]) == ("cancelled", "cancelled", True)
+
+
+def test_audit_runs_list_shows_the_requester_and_filters_by_status_and_source(
+    app: FastAPI, client: TestClient, operator: str
+) -> None:
+    done, _ = completed_fixture_run(app, client, operator)
+    pending = start(client, operator).json()["id"]
+    client.post(f"/api/v1/discovery/runs/{pending}/cancel", headers=mutation_headers(operator))
+    everything = client.get("/api/v1/discovery/runs").json()["items"]
+    assert {r["id"] for r in everything} == {done, pending}
+    assert {r["created_by_name"] for r in everything} == {"operator user"}  # the requester's display name
+    assert [r["id"] for r in client.get("/api/v1/discovery/runs?status=cancelled").json()["items"]] == [pending]
+    assert [r["id"] for r in client.get("/api/v1/discovery/runs?status=completed").json()["items"]] == [done]
+    assert client.get("/api/v1/discovery/runs?provider=operator_seed_csv").json()["items"] == []
+    assert len(client.get(f"/api/v1/discovery/runs?provider={FIXTURE}").json()["items"]) == 2
+    assert client.get("/api/v1/discovery/runs?status=exhaustive").status_code == 422
+    assert client.get("/api/v1/discovery/runs?provider=https://x.example/").status_code == 422

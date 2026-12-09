@@ -118,3 +118,14 @@ Cancellation is idempotent and cooperative.
 - **Keep the history:** runs, decisions, links and accounts are retained.
 - **Revert code:** revert the P2.4 commits.
 - **Schema:** downgrade 0009 only on a disposable database.
+
+## Amendment (2026-12-09, audit G08; proposed, awaiting owner)
+
+This section records corrections made by the 2026-12-09 audit fixes. It does not change the Status line; the owner accepts or rejects it.
+
+1. **Listings become reviewable together with their identity check (F068).** §4 "links up to 30 staged candidates to the run, then runs the P2.3 resolver" is now one transaction: the run's listing links are committed by the resolver's commit, so a crash or a resolver error leaves no listing admissible without its same-campus suggestions (the job retries, or fails on its last attempt with nothing linked). The run row is locked `FOR NO KEY UPDATE`, so a cancel is never blocked by the worker's open transaction.
+2. **Rejected stays rejected (F067).** Following the owner decision "unchanged content stays rejected", OSM and fixture runs no longer link a listing whose `discovery_candidates.status` is `rejected` (seed review runs already skipped it). `accept_new` and `attach_existing` refuse a rejected listing (409) wherever it is still shown. A revised listing is reset to `unreviewed` by staging and is reviewable again.
+3. **Orphaned runs (F069).** A run left `running` after its job was dead-lettered is failed with `worker_lost` when the organization next requests a run; `cancel` still closes it as `cancelled`/`worker_lost`. The run page shows "Stopped: the worker was lost" and stops polling when the job can no longer run.
+4. **Seed review runs honour cancellation (F071).** A seed review run whose cancellation committed during linking or resolution ends `cancelled`, never `completed` (§5).
+5. **Runs landing (F076).** The runs table shows the requester (display name, else email) and filters by status and source (`GET /runs?status=&provider=`).
+6. **No correction path for admissions yet (F073; owner decision needed).** `REVIEW_TRANSITIONS` has no exit from `accepted` or `rejected`, an `accept_new` link has no suggestion id (P2.3 undo cannot end it), and a seed row rejected by mistake is never shown again. The `reject` refusal for such a link no longer points to an identity-review undo that cannot exist. Proposed safe default until the owner decides: keep both decisions final, and correct a mistaken admission by archiving the account through P1.4 (history kept); no new reversal action is added without an owner decision.

@@ -25,6 +25,8 @@ export type Run = {
   review_counts: { pending: number; accepted: number; rejected: number; deferred: number };
   job_status: string | null;
   cancel_requested: boolean;
+  created_by: string;
+  created_by_name: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -82,13 +84,31 @@ export type SourceOption = {
 };
 
 export const ACTIVE: RunStatus[] = ["pending", "running"];
+export const RUN_STATUSES: RunStatus[] = ["pending", "running", "completed", "partial", "failed", "cancelled"];
 
-export function statusLabel(run: Pick<Run, "status" | "truncated" | "partial_reason" | "error_code">): string {
+// The P1.5 job can no longer run the handler: a `running` run with such a job is orphaned (its worker died).
+const JOB_GONE = ["succeeded", "dead", "cancelled"];
+
+type StatusFields = Pick<Run, "status" | "truncated" | "partial_reason" | "error_code"> &
+  Partial<Pick<Run, "job_status">>;
+
+export function workerLost(run: StatusFields): boolean {
+  return run.status === "running" && JOB_GONE.includes(run.job_status ?? "");
+}
+
+/** Whether the page should keep polling: never for a run whose worker is gone. */
+export function isActive(run: StatusFields): boolean {
+  return ACTIVE.includes(run.status) && !workerLost(run);
+}
+
+export function statusLabel(run: StatusFields): string {
   switch (run.status) {
     case "pending":
       return "Queued";
     case "running":
-      return "Running";
+      return workerLost(run)
+        ? "Stopped: the worker was lost (start a new run or cancel this one to close it)"
+        : "Running";
     case "completed":
       return run.truncated ? "Completed (bounded: more listings exist than this run took)" : "Completed (bounded run)";
     case "partial":
