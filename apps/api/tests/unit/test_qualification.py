@@ -1,4 +1,4 @@
-"""P3.3 QUALIFY-01..06 (pure rubric `school-qualification-1.0`)."""
+"""P3.3 QUALIFY-01..06 (pure rubric `school-qualification-1.1`)."""
 
 import re
 from dataclasses import replace
@@ -51,7 +51,7 @@ def run(facts: list[EvidenceFact], offer: OfferView | None = OFFER, links: int =
 
 def test_qualify_01_four_ordinal_dimensions_and_no_probability() -> None:
     result = run(strong_facts())
-    assert result["rubric_version"] == "school-qualification-1.0"
+    assert result["rubric_version"] == "school-qualification-1.1"
     assert list(result["dimensions"]) == ["customer_fit", "need_evidence", "accessibility", "delivery_fit"]
     for dim in result["dimensions"].values():
         assert dim["value"] in ("strong", "moderate", "weak", "unknown") and dim["reason"]
@@ -107,10 +107,46 @@ def test_qualify_05_documented_deferral_nurtures_guessed_one_does_not() -> None:
     assert proven["decision"] == "nurture" and "No reminder is scheduled" in proven["decision_reason"]
     guessed = run([*strong_facts(), fact("review_deferral", {"reason": "budget_cycle", "until": future},
                                          status="hypothesis")])  # fmt: skip
-    assert guessed["decision"] == "contact_now"  # an unverified guess changes nothing
+    # A guess is not a documented deferral (never nurture), but it must be checked before prioritising (QUALIFY-05).
+    assert guessed["decision"] == "investigate" and guessed["decision_fact_ids"] == []
+    assert guessed["blocking"] == ["an unverified possible deferral needs checking"]
+    assert guessed["questions"][0] == rubric.DEFERRAL_QUESTION
     past = (NOW - timedelta(days=1)).date().isoformat()
     lapsed = run([*strong_facts(), fact("review_deferral", {"reason": "budget_cycle", "until": past})])
     assert lapsed["decision"] == "contact_now"
+    lapsed_guess = run([*strong_facts(), fact("review_deferral", {"reason": "budget_cycle", "until": past},
+                                              status="hypothesis")])  # fmt: skip
+    assert lapsed_guess["decision"] == "contact_now"  # a guess that would have ended already blocks nothing
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        {"status": "hypothesis"},
+        {"status": "disputed"},
+        {"expires": NOW - timedelta(days=1)},  # once documented, but the source's rights lapsed (stale)
+        {"storage": "metadata_only"},  # a listing cannot document a school's request
+    ],
+)
+def test_qualify_05_unverified_disputed_or_stale_deferral_in_force_blocks_contact_now(variant: dict[str, Any]) -> None:
+    future = (NOW + timedelta(days=60)).date().isoformat()
+    result = run(
+        [*strong_facts(), fact("review_deferral", {"reason": "contract_in_place", "until": future}, **variant)]
+    )
+    assert result["decision"] == "investigate"
+    assert "an unverified possible deferral needs checking" in result["blocking"]
+    assert result["questions"][0] == rubric.DEFERRAL_QUESTION
+    rejected = run([*strong_facts(), fact("review_deferral", {"reason": "contract_in_place", "until": future},
+                                          status="rejected")])  # fmt: skip
+    assert rejected["decision"] == "contact_now"  # a reviewer-rejected entry is not evidence of anything
+
+
+def test_qualify_05_documented_deferral_still_nurtures_alongside_a_guess() -> None:
+    future = (NOW + timedelta(days=60)).date().isoformat()
+    guess = fact("review_deferral", {"reason": "contract_in_place", "until": future}, status="hypothesis")
+    facts = [*strong_facts(), fact("review_deferral", {"reason": "budget_cycle", "until": future}), guess]
+    result = run(facts)
+    assert result["decision"] == "nurture" and rubric.DEFERRAL_QUESTION not in result["questions"]
 
 
 @pytest.mark.parametrize(
@@ -140,13 +176,35 @@ def test_conflicts_and_stale_evidence_block_contact_now() -> None:
     assert stale["decision"] == "investigate" and any("re-checking" in b for b in stale["blocking"])
 
 
+IDENTITY: list[Any] = ["Crescent Valley Grammar School", "crescent valley grammar school", "Lahore", "Johar Town",
+                       "v-1", ["c-1"]]  # fmt: skip
+
+
 def test_digest_tracks_offer_revision_and_deferral_validity() -> None:
     facts = [fact("review_deferral", {"reason": "budget_cycle", "until": (NOW + timedelta(days=1)).date().isoformat()})]
-    base = rubric.input_digest("d" * 64, OFFER, facts, NOW)
-    assert base == rubric.input_digest("d" * 64, OFFER, facts, NOW)
+    base = rubric.input_digest("d" * 64, OFFER, facts, NOW, IDENTITY)
+    assert base == rubric.input_digest("d" * 64, OFFER, facts, NOW, IDENTITY)
     republished = replace(OFFER, revision_id="r-2")
-    assert rubric.input_digest("d" * 64, republished, facts, NOW) != base
-    assert rubric.input_digest("d" * 64, OFFER, facts, NOW + timedelta(days=3)) != base
+    assert rubric.input_digest("d" * 64, republished, facts, NOW, IDENTITY) != base
+    assert rubric.input_digest("d" * 64, OFFER, facts, NOW + timedelta(days=3), IDENTITY) != base
+    archived = replace(OFFER, published=False, revision_id=None, capability_version=None, sellable_capabilities=())
+    assert rubric.input_digest("d" * 64, archived, facts, NOW, IDENTITY) != base  # unpublishing invalidates
+    assert rubric.input_digest("d" * 64, None, facts, NOW, IDENTITY) != base
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        ["Crescent Valley School", "crescent valley school", "Lahore", "Johar Town", "v-1", ["c-1"]],  # renamed
+        ["Crescent Valley Grammar School", "crescent valley grammar school", "Lahore", "Gulberg", "v-1", ["c-1"]],
+        ["Crescent Valley Grammar School", "crescent valley grammar school", "Lahore", "Johar Town", "v-1", ["c-2"]],
+        ["Crescent Valley Grammar School", "crescent valley grammar school", "Lahore", "Johar Town", "v-2", ["c-1"]],
+    ],
+)
+def test_digest_tracks_school_identity(changed: list[Any]) -> None:
+    """A rename, a move, a swapped listing link (same count) or a new vertical makes the assessment stale."""
+    base = rubric.input_digest("d" * 64, OFFER, [], NOW, IDENTITY)
+    assert rubric.input_digest("d" * 64, OFFER, [], NOW, changed) != base
 
 
 def test_audit_impossible_deferral_dates_are_refused_and_stored_ones_never_crash() -> None:

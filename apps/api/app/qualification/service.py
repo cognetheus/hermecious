@@ -7,9 +7,11 @@ revision only when the inputs changed (otherwise it returns the latest).
 
 `override` appends a reviewer revision, which needs `expected_revision`, a
 reason and typed changes. It keeps the machine explanation and refuses
-anything that contradicts a supported hard disqualifier. Rows are
-append-only; reads flag `needs_reassessment` when evidence, rights, offer
-or deferral validity has changed since the latest revision.
+anything that contradicts a supported hard disqualifier, and a strong
+delivery fit unless the assessed offer revision is still published for the
+account's vertical with a sales-approved capability. Rows are append-only;
+reads flag `needs_reassessment` when evidence, rights, offer, deferral
+validity or the school's identity has changed since the latest revision.
 """
 
 import uuid
@@ -26,10 +28,12 @@ from app.auth.dependencies import Capability
 from app.auth.service import Actor
 from app.core.clock import Clock
 from app.core.errors import Conflict, InvalidRequest, NotFound
+from app.core.logging import scrub_text
 from app.offers import service as offer_service
 from app.offers.models import Offer, OfferRevision, OfferStatus, RevisionState
 from app.qualification import rubric
 from app.qualification.models import Assessment
+from app.resolution.models import CandidateAccountLink
 from app.signals import rubric as signal_rubric
 from app.signals import service as signal_service
 from app.signals.models import SchoolSignalSnapshot
@@ -74,6 +78,15 @@ def offer_view(db: Session, org: uuid.UUID, account: Account, offer_id: uuid.UUI
     )  # fmt: skip
 
 
+def identity(db: Session, org: uuid.UUID, account: Account) -> list[Any]:
+    """What makes this the same school: a rename, a move or a swapped listing link means the assessment is stale."""
+    listings = sorted(str(c) for c in db.scalars(select(CandidateAccountLink.candidate_id).where(
+        CandidateAccountLink.organization_id == org, CandidateAccountLink.account_id == account.id,
+        CandidateAccountLink.unlinked_at.is_(None))))  # fmt: skip
+    return [account.canonical_name, account.normalized_name, account.city, account.locality,
+            str(account.vertical_id), listings]  # fmt: skip
+
+
 def _latest(db: Session, org: uuid.UUID, account_id: uuid.UUID) -> Assessment | None:
     return db.scalar(
         select(Assessment)
@@ -96,7 +109,7 @@ def assess(
     facts, _links = signal_service.evidence(db, org, account_id)
     offer = offer_view(db, org, account, offer_id)
     result = rubric.assess(facts, snapshot.signals_json["signals"], offer, now)
-    digest = rubric.input_digest(snapshot.input_digest, offer, facts, now)
+    digest = rubric.input_digest(snapshot.input_digest, offer, facts, now, identity(db, org, account))
     _account(db, org, account_id, lock=True)  # serializes revision numbering per account
     latest = _latest(db, org, account_id)
     if latest is not None and latest.input_digest == digest:
@@ -124,6 +137,21 @@ def assess(
     return row, True
 
 
+def _offer_supports_strong(db: Session, org: uuid.UUID, account: Account, latest: Assessment) -> bool:
+    """Strong delivery needs the assessed offer to be published *now*, for this vertical, with a sales-approved
+    capability, at the same revision the assessment recorded (QUALIFY-06). Anything else fails closed."""
+    if latest.offer_id is None or latest.offer_revision_id is None:
+        return False
+    try:
+        offer = offer_view(db, org, account, latest.offer_id)
+    except NotFound:
+        return False
+    return bool(
+        offer is not None and offer.published and offer.vertical_matches and offer.sellable_capabilities
+        and offer.revision_id == str(latest.offer_revision_id)
+    )  # fmt: skip
+
+
 def override(
     db: Session, *, actor: Actor, clock: Clock, account_id: uuid.UUID, assessment_id: uuid.UUID,
     expected_revision: int, reason: str, decision: str | None, dimensions: dict[str, str],
@@ -131,7 +159,7 @@ def override(
 ) -> Assessment:  # fmt: skip
     account_service._require(actor, Capability.MUTATE)
     org = actor.organization_id
-    _account(db, org, account_id, lock=True)
+    account = _account(db, org, account_id, lock=True)
     latest = _latest(db, org, account_id)
     if latest is None or latest.id != assessment_id:
         if db.scalar(select(Assessment.id).where(Assessment.organization_id == org, Assessment.id == assessment_id)):
@@ -142,6 +170,8 @@ def override(
     reason = " ".join(reason.split())
     if not 3 <= len(reason) <= 1000:
         raise InvalidRequest("reason must be 3-1000 characters")
+    # Free text: never keep a number or email in review history or anything frozen from it (as approvals, contacts).
+    reason = scrub_text(reason, limit=2000)[:1000]  # a placeholder can be longer than what it replaced
     changes: dict[str, str] = {k: v for k, v in dimensions.items() if getattr(latest, k) != v}
     if decision is not None and decision != latest.decision:
         changes["decision"] = decision
@@ -152,8 +182,9 @@ def override(
     hard = [f for f in facts if f.claim_type == "hard_disqualifier" and signal_rubric.eligibility(f, now) == "usable"]
     if hard and changes.get("decision", latest.decision) != "exclude":
         raise Conflict("a cited hard disqualifier is recorded; this account must stay excluded")
-    if changes.get("delivery_fit") == "strong" and latest.offer_revision_id is None:
-        raise Conflict("delivery fit cannot be strong without a published offer revision")
+    if changes.get("delivery_fit") == "strong" and not _offer_supports_strong(db, org, account, latest):
+        raise Conflict("delivery fit cannot be strong: the assessed offer is not published for this vertical with "
+                       "sales-approved capabilities at the assessed revision; reassess first")  # fmt: skip
     known = {f.fact_id for f in facts}
     if any(str(i) not in known for i in evidence_fact_ids):
         raise InvalidRequest("evidence must be current facts of this account")
@@ -198,6 +229,8 @@ def view(row: Assessment) -> dict[str, Any]:
         "decision_text": rubric.CONTACT_NOW_TEXT if row.decision == "contact_now" else explanation["decision_reason"]
         if row.decision == explanation["decision"] else f"Reviewer decision: {row.decision.replace('_', ' ')}.",
         "machine_reason": explanation["decision_reason"], "blocking": explanation["blocking"],
+        # the hard disqualifier or deferral facts behind a machine exclude/nurture (empty otherwise)
+        "decision_fact_ids": list(explanation.get("decision_fact_ids", [])),
         "questions": row.questions_json, "channel_eligibility": row.channel_eligibility,
         "override_reason": row.override_reason, "override_evidence_ids": row.override_evidence_ids,
         "changed_fields": row.changed_fields, "created_by": str(row.created_by),
@@ -213,7 +246,7 @@ def current_digest(db: Session, org: uuid.UUID, account: Account, offer_id: uuid
         offer = offer_view(db, org, account, offer_id)
     except NotFound:
         offer = None
-    return rubric.input_digest(signal_digest, offer, facts, now)
+    return rubric.input_digest(signal_digest, offer, facts, now, identity(db, org, account))
 
 
 def latest(db: Session, org: uuid.UUID, account_id: uuid.UUID, now: datetime) -> dict[str, Any]:

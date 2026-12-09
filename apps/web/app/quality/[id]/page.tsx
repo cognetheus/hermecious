@@ -3,10 +3,10 @@ import { notFound } from "next/navigation";
 
 import { karachiTime } from "../../../lib/accounts";
 import { apiGet, type CurrentUser } from "../../../lib/api";
-import { safeHttpsUrl } from "../../../lib/discovery";
 import type { EvalRun } from "../../../lib/evaluation";
 import NewEvaluation from "../new-evaluation";
 import { FinalizeRun, ItemReview } from "./actions";
+import { ClaimSummary } from "./claim";
 
 export const dynamic = "force-dynamic";
 
@@ -48,30 +48,40 @@ export default async function EvaluationPage({ params }: { params: Promise<{ id:
       {canEdit && !run.finalized_at ? <FinalizeRun runId={run.id} version={run.version} /> : null}
       {canEdit && run.finalized_at && run.kind === "baseline" ? <NewEvaluation baselineRunId={run.id} /> : null}
       <h2>Displayed factual claims ({run.items})</h2>
-      {(run.item_list ?? []).map((item) => {
-        const links = item.citations.map((c) => safeHttpsUrl(c.source_url ?? null)).filter((u): u is string => u !== null);
-        return (
-          <article key={item.id} aria-label={`Claim ${item.display_text.slice(0, 60)}`}>
-            <p>
-              <strong>{item.item_kind}</strong> on <Link href={`/accounts/${item.account_id}`}>account</Link>
-              {item.real_provenance ? "" : " (synthetic)"}: {item.display_text}
-            </p>
-            <p>
-              Evidence at freeze: {item.eligibility_at_freeze}; verdict: {item.verdict ?? "not reviewed"}
-              {item.remediation_fact_id ? "; withdrawn as fact (correction recorded)" : ""}
-            </p>
-            {links.map((link) => (
-              <p key={link}>
-                Source:{" "}
-                <a href={link} rel="noopener noreferrer nofollow" target="_blank">
-                  {link}
-                </a>
-              </p>
-            ))}
-            {canEdit ? <ItemReview runId={run.id} item={item} finalized={Boolean(run.finalized_at)} /> : null}
-          </article>
-        );
-      })}
+      {(run.item_list ?? []).map((item) => (
+        <article key={item.id} aria-label={`Claim ${item.display_text.slice(0, 60)}`}>
+          <ClaimSummary item={item} />
+          {canEdit ? <ItemReview runId={run.id} item={item} finalized={Boolean(run.finalized_at)} /> : null}
+        </article>
+      ))}
+      <h2>Sampled accounts ({run.sampled_accounts?.length ?? run.accounts})</h2>
+      <p>
+        Every account in the frozen sample, including those that display no claim. Confirm each school exists;
+        provenance is as of now.
+      </p>
+      <table>
+        <caption>Sampled accounts</caption>
+        <thead>
+          <tr>
+            <th scope="col">School</th>
+            <th scope="col">Locality</th>
+            <th scope="col">Provenance now</th>
+            <th scope="col">Displayed claims</th>
+          </tr>
+        </thead>
+        <tbody>
+          {(run.sampled_accounts ?? []).map((account) => (
+            <tr key={account.account_id}>
+              <td>
+                <Link href={`/accounts/${account.account_id}`}>{account.canonical_name ?? account.account_id}</Link>
+              </td>
+              <td>{account.locality ?? "unknown"}</td>
+              <td>{account.provenance_now ?? "unknown"}</td>
+              <td>{account.claims}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </main>
   );
 }

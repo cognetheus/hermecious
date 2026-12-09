@@ -83,9 +83,27 @@ There is no percentage and no composite. `channel_eligibility` is always `not_ev
 - typed changes to the decision or dimensions (extra fields give 422; no change gives 400);
 - evidence ids that are current facts of the account.
 
-**Refused:** any decision other than `exclude` while a cited hard disqualifier exists (409).
+**Refused (409):**
+- any decision other than `exclude` while a cited hard disqualifier exists;
+- `delivery_fit: strong` without a published offer revision. Audit commit ba7b7da added this check and it was missing from this ADR. The G10 amendment below tightens it.
 
 **Effect:** a new revision that keeps the machine explanation and machine values, with an `account.assessment_overridden` audit holding before and after values.
+
+## Amendment (proposed, awaiting owner)
+
+Audit group G10 (2026-12-09) made the following changes. Each one only makes `contact_now` and `strong` harder to reach.
+
+1. **Unverified deferrals (F094, rubric `school-qualification-1.1`).** A `review_deferral` that is still in force but not usable (hypothesis, disputed, stale or metadata-only; not rejected) now blocks `contact_now`. It gives `investigate` with the blocker "an unverified possible deferral needs checking" and a question. It never gives `nurture`. This follows QUALIFY-05 ("guessed future interest -> investigate") and the qualification contract ("An unverified entry yields `investigate` with a question"). Under 1.0 it was ignored, and `contact_now` could still be reached. §2 item 3 should therefore read "...and no unverified possible disqualifier or in-force deferral exists".
+2. **Identity in the digest (F095).** The input digest also covers the school's identity: canonical and normalized name, city, locality, vertical, and the ids of the active linked discovery listings. A rename, a move or a swapped listing link (even with the same count) now flags `needs_reassessment` (spec step 4).
+3. **Strong delivery overrides (F096).** An override to `delivery_fit: strong` now requires the assessed offer to be published *now*, for the account's vertical, with a sales-approved capability, at the revision the assessment recorded. Otherwise it gives 409 ("reassess first").
+4. **Decision citations (F099).** The assessment view returns `decision_fact_ids`, the cited disqualifier or deferral behind a machine `exclude` or `nurture`. The UI lists each cited fact for the decision and for every dimension.
+
+## Rubric change log
+
+| Version | Change |
+|---|---|
+| `school-qualification-1.0` | Initial rubric (2026-10-24). Audit commit ba7b7da later changed deferral validity under the same version: a deferral now ends on the Asia/Karachi calendar day, not the UTC day, and a malformed stored `until` is treated as not in force. That fix stayed at 1.0. Whether to treat it as a bug fix under 1.0 or to record it retroactively as 1.0.1 is an owner call. Rows written before and after it share the label. |
+| `school-qualification-1.1` | 2026-12-09, audit group G10 (proposed, awaiting owner): unverified in-force deferrals block `contact_now` (F094), and the digest covers school identity (F095). Every assessment written under 1.0 now reads `needs_reassessment: true` until it is reassessed. This fails closed: campaign eligibility and drafting treat a stale assessment as blocking. |
 
 ## Consequences
 

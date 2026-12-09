@@ -18,7 +18,7 @@ bash scripts/check.sh --no-integration  # skip the Docker integration tests and 
 | Web install | `npm ci` (fails if `package-lock.json` is stale) |
 | Web lint, types, tests and build | `npm run lint`, `npm run typecheck` (`next typegen` + `tsc`), `npm test` (Vitest), `npm run build` |
 | API integration tests | `scripts/test-integration.sh` |
-| Browser e2e | `scripts/test-e2e.sh` (disposable full stack, Playwright Chromium desktop + mobile, restart check) |
+| Browser e2e | `scripts/test-e2e.sh` (disposable full stack, Playwright Chromium desktop + mobile, restart check). QUALIFY-10 saves screenshots of the Qualification panel, taken after the `contact_now` assessment and after the override, to `apps/web/playwright-report/screenshots/` (gitignored, synthetic data only). Attach them to the ledger evidence for a UI E2E run |
 
 Prerequisites: `uv` 0.7.9, Node 22, Docker with Compose v2, `openssl`, and for the browser e2e also `python3`, `curl` and `npx` (`scripts/test-e2e.sh`). CI (`.github/workflows/ci.yml`, `ubuntu-24.04`) pins `uv` 0.7.9 with Python 3.13, Node 22.23.4 and the Playwright 1.64.1 system dependencies, then runs `bash scripts/check.sh`. Docker, Compose, `openssl`, `python3` and `curl` come from the runner image and are not pinned.
 

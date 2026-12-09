@@ -1,4 +1,4 @@
-"""Four-axis qualification, rubric `school-qualification-1.0` (P3.3, ADR-018). Pure and deterministic.
+"""Four-axis qualification, rubric `school-qualification-1.1` (P3.3, ADR-018). Pure and deterministic.
 
 Four separate ordinal dimensions, each `strong`, `moderate`, `weak` or `unknown`:
 `customer_fit`, `need_evidence`, `accessibility`, `delivery_fit`. Each carries
@@ -10,8 +10,13 @@ The recommendation follows a fixed precedence:
 1. `exclude`, only on a current, auditable `hard_disqualifier` fact;
 2. `nurture`, only on a current, auditable `review_deferral` that is still in force;
 3. `contact_now`, only when fit, need and access are each at least moderate, delivery is
-   strong with a currently published offer, and no signal is conflicting or stale;
+   strong with a currently published offer, no signal is conflicting or stale, and no
+   unverified possible disqualifier or in-force deferral is on record;
 4. `investigate` otherwise.
+
+Change log (also ADR-018): 1.0 initial. 1.1: an unverified, disputed, stale or listing-only
+`review_deferral` still in force blocks `contact_now` with a question (QUALIFY-05), and the
+input digest covers the school's identity (name, place, vertical, linked listings).
 
 `contact_now` is research prioritisation only. Channel eligibility is never
 evaluated here, and nothing is sent, enrolled or scheduled.
@@ -26,13 +31,14 @@ from typing import Any, Literal
 from app.core.clock import BUSINESS_TZ
 from app.signals.rubric import EvidenceFact, eligibility
 
-RUBRIC_VERSION = "school-qualification-1.0"
+RUBRIC_VERSION = "school-qualification-1.1"
 DIMENSIONS = ("customer_fit", "need_evidence", "accessibility", "delivery_fit")
 DECISIONS = ("contact_now", "investigate", "nurture", "exclude")
 Level = Literal["strong", "moderate", "weak", "unknown"]
 RANK = {"unknown": 0, "weak": 1, "moderate": 2, "strong": 3}
 SIGNAL_AREAS = {"admissions_workflow": "admissions", "fee_process": "fees", "operational_complexity": "operations"}
 CONTACT_NOW_TEXT = "Research priority: contact candidate — channel eligibility not checked."
+DEFERRAL_QUESTION = "Has the school asked to be contacted later, and until when? Confirm it from a citable source."
 
 
 @dataclass(frozen=True)
@@ -179,6 +185,9 @@ def assess(
     unverified_hard = [f for f in facts if f.claim_type == "hard_disqualifier" and eligibility(f, now) != "usable"
                        and eligibility(f, now) != "rejected"]  # fmt: skip
     deferrals = [f for f in _usable(facts, "review_deferral", now) if _deferred(f, now)]
+    # A reported, disputed, stale or listing-only deferral is not proof, but it is never ignored (QUALIFY-05).
+    unverified_deferrals = [f for f in facts if f.claim_type == "review_deferral" and _deferred(f, now)
+                            and eligibility(f, now) not in ("usable", "rejected")]  # fmt: skip
     blocking: list[str] = []
     if hard:
         decision, reason = (
@@ -206,6 +215,8 @@ def assess(
             blocking.append("evidence needs re-checking: " + ", ".join(stale))
         if unverified_hard:
             blocking.append("an unverified possible disqualifier needs checking")
+        if unverified_deferrals:
+            blocking.append("an unverified possible deferral needs checking")
         cited = []
         if blocking:
             decision, reason = (
@@ -219,6 +230,8 @@ def assess(
         for q in dim.questions:
             if q not in questions:
                 questions.append(q)
+    if unverified_deferrals and decision == "investigate":
+        questions.insert(0, DEFERRAL_QUESTION)
     if unverified_hard:
         questions.insert(0, "Is the school still operating and open to hearing from suppliers?")
     return {
@@ -245,13 +258,16 @@ def _deferred(fact: EvidenceFact, now: datetime) -> bool:
     return until > now.astimezone(BUSINESS_TZ).date()
 
 
-def input_digest(signal_digest: str, offer: OfferView | None, facts: list[EvidenceFact], now: datetime) -> str:
-    """Changes when evidence, rights, the offer's published revision or a deferral's validity changes."""
+def input_digest(
+    signal_digest: str, offer: OfferView | None, facts: list[EvidenceFact], now: datetime, identity: list[Any]
+) -> str:
+    """Changes when evidence, rights, the offer's published revision, a deferral's validity or the school's identity
+    (name, place, vertical, linked listing ids) changes."""
     deferrals = sorted(
         f"{f.fact_id}:{_deferred(f, now)}" for f in facts if f.claim_type == "review_deferral" and "until" in f.value
     )
     payload = {
-        "rubric": RUBRIC_VERSION, "signals": signal_digest, "deferrals": deferrals,
+        "rubric": RUBRIC_VERSION, "signals": signal_digest, "deferrals": deferrals, "identity": identity,
         "offer": None if offer is None else [offer.offer_id, offer.revision_id, offer.published, offer.vertical_matches,
                                              list(offer.sellable_capabilities)],
     }  # fmt: skip

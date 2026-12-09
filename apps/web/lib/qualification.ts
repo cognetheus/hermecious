@@ -18,6 +18,7 @@ export type AssessmentView = {
   decision_text: string;
   machine_reason: string;
   blocking: string[];
+  decision_fact_ids: string[]; // the cited disqualifier or deferral behind a machine exclude/nurture
   questions: string[];
   channel_eligibility: "not_evaluated";
   override_reason: string | null;
