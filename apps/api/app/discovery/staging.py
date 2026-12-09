@@ -1,8 +1,9 @@
 """Idempotent, organization-scoped staging of review candidates (P2.2).
 
 One row per (organization, provider, external_key). A replay of identical
-content changes nothing; changed permitted fields bump `revision` and leave an
-audit row with both digests. Staging never creates accounts, facts or contacts.
+content creates no revision and no audit (a newer observation only renews the
+rights window); changed permitted fields bump `revision` and leave an audit row
+with both digests. Staging never creates accounts, facts or contacts.
 """
 
 import hashlib

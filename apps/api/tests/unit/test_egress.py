@@ -1,6 +1,10 @@
 """P2.2 LIVE-04/05/09 transport guard: the pinned HTTPS client, without any real network."""
 
+import http.client
 import socket
+import ssl
+import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -16,6 +20,10 @@ from app.egress.https_client import (
     ResponseTooLarge,
     UpstreamError,
     UpstreamTransient,
+    UpstreamUncertain,
+    _DeadlineSocket,
+    _DeadlineSSLSocket,
+    _remaining,
 )
 
 ENDPOINT = "https://overpass-api.de/api/interpreter"
@@ -286,3 +294,206 @@ def test_fully_reviewed_activation_enables_the_descriptor(set_env: Callable[...,
     assert descriptor.enabled and descriptor.reviewed_by == "owner@example.invalid"
     assert descriptor.max_storage_class == "metadata_only" and descriptor.request_quota == 3
     assert "OpenStreetMap contributors" in str(descriptor.attribution)
+
+
+# --- request_json classification (P5.1 WAAD-06/07 transport layer; audit F140) ---------------------------------
+
+
+class ScriptedConnection(FakeConnection):
+    """A connection whose write or response step fails the way a real socket would."""
+
+    def __init__(
+        self, response: FakeResponse, *, on_request: Exception | None = None, on_response: Exception | None = None
+    ) -> None:
+        super().__init__(response)
+        self.on_request, self.on_response = on_request, on_response
+
+    def request(self, method: str, url: str, body: Any = None, headers: Any = None) -> None:
+        super().request(method, url, body, headers)
+        if self.on_request is not None:
+            raise self.on_request
+
+    def getresponse(self) -> FakeResponse:
+        if self.on_response is not None:
+            raise self.on_response
+        return self.response
+
+
+def scripted(
+    connection: ScriptedConnection, monotonic: Callable[[], float] | None = None
+) -> tuple[PinnedHttpsClient, list[str]]:
+    connects: list[str] = []
+
+    def connect(ip: str, host: str, timeout: float) -> ScriptedConnection:
+        connects.append(ip)
+        return connection
+
+    extra: dict[str, Any] = {"monotonic": monotonic} if monotonic else {}
+    return PinnedHttpsClient(POLICY, resolver=lambda host: ["93.184.215.14"], connect=connect, **extra), connects
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError("read timed out"), ConnectionResetError("reset"), http.client.RemoteDisconnected("closed"),
+     ssl.SSLError("bad record mac")],
+)  # fmt: skip
+def test_request_json_failure_after_the_write_is_uncertain_never_transient(failure: Exception) -> None:
+    connection = ScriptedConnection(FakeResponse(200), on_response=failure)
+    http_client, connects = scripted(connection)
+    with pytest.raises(UpstreamUncertain):
+        http_client.request_json("POST", ENDPOINT, body={"to": "x"})
+    assert len(connection.sent) == 1 and connects == ["93.184.215.14"] and connection.closed
+    assert http_client.requests == 1
+
+
+def test_request_json_failure_while_writing_is_uncertain() -> None:
+    connection = ScriptedConnection(FakeResponse(200), on_request=BrokenPipeError("half written"))
+    http_client, _ = scripted(connection)
+    with pytest.raises(UpstreamUncertain):
+        http_client.request_json("POST", ENDPOINT, body={"to": "x"})
+    assert connection.closed
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [(TimeoutError(), "connect_timeout"), (ConnectionRefusedError(), "connect_failed"),
+     (ssl.SSLCertVerificationError("bad cert"), "connect_failed")],
+)  # fmt: skip
+def test_request_json_failure_before_any_write_is_transient(failure: Exception, reason: str) -> None:
+    def refuse(ip: str, host: str, timeout: float) -> FakeConnection:
+        raise failure
+
+    http_client = PinnedHttpsClient(POLICY, resolver=lambda host: ["93.184.215.14"], connect=refuse)
+    with pytest.raises(UpstreamTransient) as error:
+        http_client.request_json("POST", ENDPOINT, body={"to": "x"})
+    assert not isinstance(error.value, UpstreamUncertain) and error.value.reason == reason
+
+
+def test_request_json_caps_the_body_refuses_redirects_and_returns_other_statuses() -> None:
+    http_client, _, _ = client(FakeResponse(200, b"x" * 65))
+    with pytest.raises(ResponseTooLarge):
+        http_client.request_json("GET", ENDPOINT)
+    for status in (301, 302, 307, 308):
+        http_client, _, _ = client(FakeResponse(status, headers={"Location": "http://169.254.169.254/"}))
+        with pytest.raises(EgressDenied) as error:
+            http_client.request_json("GET", ENDPOINT)
+        assert error.value.reason == "redirect_refused"
+    http_client, _, _ = client(FakeResponse(400, b'{"error":{}}'))
+    assert http_client.request_json("POST", ENDPOINT, body={}) == (400, b'{"error":{}}')
+
+
+@pytest.mark.parametrize("addresses", [["127.0.0.1"], ["10.0.0.7"], ["169.254.169.254"], ["93.184.215.14", "::1"]])
+def test_request_json_refuses_non_public_dns_before_connecting(addresses: list[str]) -> None:
+    http_client, connects, _ = client(addresses=addresses)
+    with pytest.raises(EgressDenied) as error:
+        http_client.request_json("POST", ENDPOINT, body={}, bearer="secret-token")
+    assert error.value.reason == "non_public_address" and connects == [] and http_client.requests == 0
+
+
+def test_request_json_sends_the_bearer_only_as_a_header_and_refuses_other_methods() -> None:
+    http_client, _, connections = client(FakeResponse(200, b"{}"))
+    http_client.request_json("GET", ENDPOINT, query={"fields": "id"}, bearer="secret-token")
+    method, target, body, headers = connections[0].sent[0]
+    assert (method, target, body) == ("GET", "/api/interpreter?fields=id", None)
+    assert headers["Authorization"] == "Bearer secret-token" and "secret-token" not in target
+    for method_name in ("PUT", "DELETE", "PATCH", "get"):
+        refusing = PinnedHttpsClient(POLICY, resolver=lambda host: pytest.fail("resolved"))
+        with pytest.raises(EgressDenied) as error:
+            refusing.request_json(method_name, ENDPOINT)
+        assert error.value.reason == "method_not_allowed" and refusing.requests == 0
+
+
+# --- one total deadline per request (audit F053 / F145) --------------------------------------------------------
+
+
+class Monotonic:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class SlowResponse(FakeResponse):
+    """A body that does arrive, but only after the clock has moved on (a trickling peer)."""
+
+    def __init__(self, clock: Monotonic, seconds: float, body: bytes = b"{}") -> None:
+        super().__init__(200, body)
+        self.clock, self.seconds = clock, seconds
+
+    def read(self, amt: int | None = None) -> bytes:
+        self.clock.now += self.seconds
+        return super().read(amt)
+
+
+def test_a_body_trickling_past_the_total_deadline_fails_as_a_timeout() -> None:
+    clock = Monotonic()
+    connection = ScriptedConnection(SlowResponse(clock, POLICY.timeout_seconds + 0.5))
+    http_client, _ = scripted(connection, clock)
+    with pytest.raises(UpstreamTransient) as error:
+        http_client.post_form(ENDPOINT, {"data": "q"})
+    assert error.value.reason == "timeout" and connection.closed
+
+    clock = Monotonic()
+    connection = ScriptedConnection(SlowResponse(clock, POLICY.timeout_seconds + 0.5))
+    http_client, _ = scripted(connection, clock)
+    with pytest.raises(UpstreamUncertain):  # a send may have been accepted: never "transient", never resent
+        http_client.request_json("POST", ENDPOINT, body={})
+    assert connection.closed
+
+
+def test_slow_headers_count_against_the_same_deadline() -> None:
+    clock = Monotonic()
+
+    class SlowHeaders(ScriptedConnection):
+        def getresponse(self) -> FakeResponse:
+            clock.now += POLICY.timeout_seconds
+            return self.response
+
+    http_client, _ = scripted(SlowHeaders(FakeResponse(200, b"{}")), clock)
+    with pytest.raises(UpstreamTransient) as error:
+        http_client.post_form(ENDPOINT, {"data": "q"})
+    assert error.value.reason == "timeout"
+
+
+def test_a_response_inside_the_deadline_is_returned() -> None:
+    clock = Monotonic()
+    http_client, _ = scripted(ScriptedConnection(SlowResponse(clock, POLICY.timeout_seconds - 0.5, b"ok")), clock)
+    assert http_client.post_form(ENDPOINT, {"data": "q"}) == b"ok"
+
+
+def test_the_pinned_socket_bounds_a_trickling_peer_by_one_absolute_deadline() -> None:
+    """Real sockets, no network: a per-recv timeout alone would let this peer hold the read for about 3 s."""
+    left, right = socket.socketpair()
+    reader = _DeadlineSocket(fileno=left.detach())
+    reader.settimeout(0.4)  # per-operation timeout, never reached by a one-byte-per-0.1 s peer
+    stop = threading.Event()
+
+    def trickle() -> None:
+        try:
+            for _ in range(30):
+                if stop.wait(0.1):
+                    return
+                right.sendall(b"x")
+        except OSError:
+            return
+
+    sender = threading.Thread(target=trickle)
+    sender.start()
+    reader.deadline = time.monotonic() + 0.5
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            reader.makefile("rb").read(100)
+        assert time.monotonic() - started < 1.5
+    finally:
+        stop.set()
+        sender.join(timeout=5)
+        reader.close()
+        right.close()
+
+
+def test_the_pinned_tls_connector_uses_the_deadline_socket() -> None:
+    assert issubclass(_DeadlineSSLSocket, _DeadlineSocket) and issubclass(_DeadlineSSLSocket, ssl.SSLSocket)
+    with pytest.raises(TimeoutError):
+        _remaining(time.monotonic() - 0.01)

@@ -284,6 +284,48 @@ def test_waad_06_timeout_after_the_write_is_indeterminate_and_never_resent() -> 
     assert (early.outcome, early.retriable) == ("definitive_rejected", True)  # nothing was written
 
 
+class _SocketAfterWrite:
+    """Stands in for the pinned TLS connection: the request is written, then the socket fails."""
+
+    def __init__(self, failure: Exception) -> None:
+        self.failure, self.sent, self.closed = failure, 0, False
+
+    def request(self, method: str, url: str, body: Any = None, headers: Any = None) -> None:
+        self.sent += 1
+
+    def getresponse(self) -> Any:
+        raise self.failure
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("read timed out"), ConnectionResetError("reset by peer")])
+def test_waad_06_through_the_real_pinned_client_a_post_write_failure_is_indeterminate(failure: Exception) -> None:
+    """Drives the real `PinnedHttpsClient.request_json` classification, not a pre-classified fake (audit F140)."""
+    connections: list[_SocketAfterWrite] = []
+
+    def connect(ip: str, host: str, timeout: float) -> _SocketAfterWrite:
+        connections.append(_SocketAfterWrite(failure))
+        return connections[-1]
+
+    http = PinnedHttpsClient(wa.egress_policy(connection()), resolver=lambda _h: ["157.240.1.1"], connect=connect)
+    settings = make_settings(whatsapp_mode="contract_test")
+    sender = wa.build_transport(settings, connection(), lambda: NOW, http=http)
+    result = sender.send_template(intent(), RECIPIENT_RESOLVED, template())
+    assert (result.outcome, result.error_class, result.retriable) == ("indeterminate", "provider_uncertain", False)
+    assert len(connections) == 1 and connections[0].sent == 1 and connections[0].closed and http.requests == 1
+
+    def refuse(ip: str, host: str, timeout: float) -> _SocketAfterWrite:
+        raise TimeoutError("connect timed out")
+
+    unsent = wa.build_transport(
+        settings, connection(), lambda: NOW,
+        http=PinnedHttpsClient(wa.egress_policy(connection()), resolver=lambda _h: ["157.240.1.1"], connect=refuse),
+    ).send_template(intent(), RECIPIENT_RESOLVED, template())  # fmt: skip
+    assert (unsent.outcome, unsent.error_class, unsent.retriable) == ("definitive_rejected", "provider_transient", True)
+
+
 # --- WAAD-07 ------------------------------------------------------------------------------------------------------
 
 

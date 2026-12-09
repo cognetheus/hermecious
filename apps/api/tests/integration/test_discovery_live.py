@@ -307,6 +307,34 @@ def test_live_03_malformed_payloads_stop_without_persisting(
     assert count(app, SourceRecord) == count(app, DiscoveryCandidate) == 0
 
 
+def test_live_03_hostile_types_ids_coordinates_and_nesting_fail_safely_instead_of_crashing(
+    app: FastAPI, app_settings: Settings, clock: FixedClock
+) -> None:
+    """Shapes that used to escape as TypeError/ValueError/OverflowError/RecursionError and fail the worker job."""
+    actor = make_actor(app)
+    hostile: list[Any] = [
+        {"type": ["node"], "id": 4101, "lat": 31.5, "lon": 74.3, "tags": {"name": "List Type (test)"}},
+        {"type": {"k": "v"}, "id": 4102, "lat": 31.5, "lon": 74.3, "tags": {"name": "Dict Type (test)"}},
+        element("node", 10**20, "Twenty Digit Id (test)"),
+        {"type": "node", "id": 4103, "lat": 10**400, "lon": 74.3, "tags": {"name": "Huge Lat (test)"}},
+        {"type": "way", "id": 4104, "center": {"lat": 31.5, "lon": float("nan")}, "tags": {"name": "NaN (test)"}},
+        element("node", 10**19 - 1, "Largest Id (test)"),
+    ]
+    report = run(app, actor, adapter(reviewed(app_settings), FakeHttp(overpass(hostile)), clock))
+    assert {p.external_key for p in report.candidates} == {f"node/{10**19 - 1}"}
+    assert report.rejection_reasons == {"missing_key": 5} and report.stop_reason == "completed"
+
+    deep = b'{"elements": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+    assert len(deep) < 1_000_000  # under the response cap: the parser, not the transport, must refuse it
+    nested = run(app, actor, adapter(reviewed(app_settings), FakeHttp(deep), clock))
+    assert (nested.stop_reason, nested.partial, nested.rejection_reasons) == (
+        "upstream_error",
+        True,
+        {"upstream_malformed_json": 1},
+    )
+    assert count(app, DiscoveryCandidate) == 1
+
+
 # --- LIVE-04: ceilings and truthful truncation ---------------------------------------------------------------
 
 
@@ -321,6 +349,20 @@ def test_live_04_thirty_one_plus_results_are_capped_at_thirty_and_marked_truncat
     assert (report.accepted_count, report.truncated, report.stop_reason) == (30, True, "candidate_cap")
     assert report.partial is False and count(app, DiscoveryCandidate) == 30 and http.requests == 1
     assert "never an exhaustive list" in report.completeness_note
+
+
+def test_live_04_exactly_thirty_results_fill_the_cap_but_are_not_truncated(
+    app: FastAPI, app_settings: Settings, clock: FixedClock
+) -> None:
+    """The adapter asked for 31 and got 30: it said no more exist, so the report must not claim truncation."""
+    actor = make_actor(app)
+    exact = [element("node", 5100 + i, f"Synthetic Exact School {i:02d} (test)") for i in range(30)]
+    report = run(app, actor, adapter(reviewed(app_settings), FakeHttp(overpass(exact)), clock))
+    assert (report.accepted_count, report.stop_reason) == (30, "candidate_cap")
+    assert (report.truncated, report.partial) == (False, False)
+    one_more = [*exact, element("node", 5200, "Synthetic Extra School (test)")]
+    report = run(app, actor, adapter(reviewed(app_settings), FakeHttp(overpass(one_more)), clock))
+    assert (report.accepted_count, report.truncated) == (30, True)
 
 
 def test_live_04_oversized_response_and_runtime_ceiling(
@@ -473,6 +515,77 @@ def test_live_07_identical_replay_is_a_no_op_and_changes_are_audited_revisions(
     assert revision_audits[0].target_id == node.id and count(app, DiscoveryCandidate) == 3
 
 
+def test_live_07_a_newer_identical_observation_renews_the_rights_window_and_an_older_one_never_does(
+    app: FastAPI, app_settings: Settings, clock: FixedClock
+) -> None:
+    actor = make_actor(app)
+    first_seen = clock.now()
+    run(app, actor, adapter(reviewed(app_settings), FakeHttp(overpass(GOOD)), clock))
+
+    clock.advance(timedelta(days=31))  # the first observation is now past its 30-day retention
+    renewed_at = clock.now()
+    replay = run(app, actor, adapter(reviewed(app_settings), FakeHttp(overpass(GOOD)), clock))
+    assert (replay.staged_unchanged_count, replay.staged_revised_count, replay.already_recorded_count) == (3, 0, 3)
+    for candidate in rows(app, DiscoveryCandidate):
+        assert (candidate.observed_at, candidate.expires_at) == (renewed_at, renewed_at + timedelta(days=30))
+        assert candidate.revision == 1 and candidate.rights_policy_version == osm.RIGHTS_POLICY
+    for record in rows(app, SourceRecord):
+        assert (record.observed_at, record.expires_at) == (renewed_at, renewed_at + timedelta(days=30))
+    assert audits(app, "discovery.candidate_revised") == []  # identical content: renewal is not a revision
+
+    older = adapter(reviewed(app_settings), FakeHttp(overpass(GOOD)), clock)
+    older.now = lambda: renewed_at - timedelta(days=5)  # a stale capture (still inside its own retention window)
+    stale = run(app, actor, older)
+    assert stale.accepted_count == 3 and stale.staged_unchanged_count == 3
+    for candidate in rows(app, DiscoveryCandidate):
+        assert (candidate.observed_at, candidate.expires_at) == (renewed_at, renewed_at + timedelta(days=30))
+    for record in rows(app, SourceRecord):
+        assert (record.observed_at, record.expires_at) == (renewed_at, renewed_at + timedelta(days=30))
+    assert first_seen < renewed_at and audits(app, "discovery.candidate_revised") == []
+
+
+def test_live_07_concurrent_osm_runs_for_one_organization_record_each_listing_once(
+    app: FastAPI, app_settings: Settings, clock: FixedClock
+) -> None:
+    """Two runs finish their search together and race to persist the same listings (audit F059)."""
+    actor = make_actor(app)
+    listings = [element("node", 6000 + i, f"Synthetic Race School {i:02d} (test)") for i in range(30)]
+    barrier = threading.Barrier(2)
+    reports: list[DiscoveryFixtureReport] = []
+    errors: list[BaseException] = []
+
+    def together() -> None:
+        barrier.wait(timeout=10)
+
+    def worker() -> None:
+        try:
+            http = FakeHttp(overpass(listings), on_call=together)
+            reports.append(run(app, actor, adapter(reviewed(app_settings), http, clock)))
+        except BaseException as exc:  # noqa: BLE001  # surfaced by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert errors == [] and len(reports) == 2
+    for report in reports:
+        assert "provenance_refused" not in report.rejection_reasons
+        assert report.accepted_count == 30 and report.persisted_count + report.already_recorded_count == 30
+        assert report.staged_new_count + report.staged_unchanged_count == 30
+    assert sorted(r.persisted_count for r in reports) == [0, 30]
+    assert count(app, SourceRecord) == count(app, DiscoveryCandidate) == 30
+    with db(app) as session:
+        orphans = session.scalar(
+            text("SELECT count(*) FROM discovery_candidates c LEFT JOIN source_records s ON s.id = c.source_record_id "
+                 "WHERE s.id IS NULL")
+        )  # fmt: skip
+    assert orphans == 0
+    run_audits = audits(app, "discovery.source_run")
+    assert sorted(a.details_json["persisted"] for a in run_audits) == [0, 30]
+
+
 # --- LIVE-07 / LIVE-08: CSV seed import ------------------------------------------------------------------------
 
 CSV_OK = (
@@ -584,6 +697,27 @@ def test_live_08_bad_rows_are_rejected_individually_without_echoing_content(app:
     assert [c.external_key for c in rows(app, DiscoveryCandidate)] == ["good-1"]
     stored = database_text(app) + json.dumps(asdict(result))
     assert not any(s in stored for s in ("HYPERLINK", "evil.example", "calc", "Karachi Seed", "@SUM"))
+
+
+def test_live_08_full_width_formula_prefixes_are_refused_after_normalization(app: FastAPI) -> None:
+    """NFKC folds ＝ ﹦ ＋ ＠ － ｜ into = + @ - |: the formula check runs on the cleaned text too (audit F054)."""
+    actor = make_actor(app)
+    data = (
+        "school_name,city,locality,source_reference\n"
+        "Good Wide School (test),Lahore,,ref-1\n"
+        '＝HYPERLINK("http://evil.example"),Lahore,,ref-2\n'
+        "﹦cmd|calc,Lahore,,ref-3\n"
+        "＋cmd,Lahore,,ref-4\n"
+        "＠SUM(1+1),Lahore,,ref-5\n"
+        "Wide Locality (test),Lahore,－2+3,ref-6\n"
+        "Wide Pipe (test),Lahore,,｜ref-7\n"
+    )
+    result = seed(app, actor, data)
+    assert (result.accepted_count, result.rejection_reasons) == (1, {"formula_like": 6})
+    assert result.rejected_rows == [2, 3, 4, 5, 6, 7]
+    assert [c.display_name for c in rows(app, DiscoveryCandidate)] == ["Good Wide School (test)"]
+    stored = database_text(app)
+    assert not any(s in stored for s in ("HYPERLINK", "evil.example", "calc", "SUM(", "cmd"))
 
 
 # --- LIVE-08 / LIVE-09: HTTP surface, RBAC, CSRF, org isolation -------------------------------------------
