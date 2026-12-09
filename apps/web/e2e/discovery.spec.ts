@@ -2,8 +2,10 @@ import { expect, type Page, test } from "@playwright/test";
 
 import { login } from "./helpers";
 
-// RUN-10 (and the UI half of RUN-09): browser -> API -> durable job -> worker -> offline fixture source ->
+// RUN-10 (and the role/restart half of RUN-09): browser -> API -> durable job -> worker -> offline fixture source ->
 // staged listings -> reviewer admission -> P1.4 account. The fixture is synthetic; nothing is sent anywhere.
+// The fixture has no Urdu or markup names, so the RUN-09 rendering half (lang="ur" dir="rtl", literal "<b>", long
+// names) is covered by tests/discovery-candidate.test.tsx, which renders the real listing card in a DOM.
 
 test.describe.configure({ mode: "serial" });
 
@@ -53,7 +55,7 @@ test("RUN-10 operator starts a bounded fixture run, reviews evidence and admits 
   await expect(page.getByText(/qualified/i)).toHaveCount(0);
 });
 
-test("RUN-09 observer sees the run read-only with escaped text and no review controls", async ({ page }) => {
+test("RUN-09 observer sees the run read-only with no review controls", async ({ page }) => {
   await login(page, "observer");
   await page.goto("/discovery");
   await expect(page.getByRole("link", { name: "New discovery run" })).toHaveCount(0);

@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounts.models import Account
-from app.api.dependencies import AppClock
+from app.api.dependencies import AppClock, AppSettings
 from app.auth.dependencies import CurrentActor, allow_roles, authorize_request
 from app.auth.models import Role
 from app.core.errors import NotFound
@@ -108,6 +108,7 @@ def get_suggestion(suggestion_id: uuid.UUID, actor: CurrentActor, db: DbSession)
         {"id": str(d.id), "action": d.action, "prior_status": d.prior_status, "next_status": d.next_status,
          "reason": d.reason, "actor_user_id": str(d.actor_user_id), "held_fact_ids": d.held_fact_ids,
          "reverses_decision_id": str(d.reverses_decision_id) if d.reverses_decision_id else None,
+         "evidence_source_record_ids": d.evidence_source_record_ids, "evidence": d.evidence_json,
          "recorded_at": d.recorded_at.isoformat()}
         for d in decisions
     ]  # fmt: skip
@@ -118,7 +119,12 @@ def get_suggestion(suggestion_id: uuid.UUID, actor: CurrentActor, db: DbSession)
 @router.post("/suggestions/{suggestion_id}/decisions")
 @allow_roles(Role.OWNER, Role.OPERATOR)
 def decide(
-    suggestion_id: uuid.UUID, body: DecisionBody, actor: CurrentActor, db: DbSession, clock: AppClock
+    suggestion_id: uuid.UUID,
+    body: DecisionBody,
+    actor: CurrentActor,
+    db: DbSession,
+    clock: AppClock,
+    settings: AppSettings,
 ) -> JSONResponse:
     result = service.decide(
         db,
@@ -129,6 +135,7 @@ def decide(
         action=body.action,
         expected_version=body.expected_version,
         reason=body.reason,
+        settings=settings,
     )
     org = actor.organization_id
     view = service.suggestion_view(result.suggestion, _sides(db, org, [result.suggestion]))

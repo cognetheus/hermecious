@@ -9,10 +9,13 @@ pending suggestions. It never merges and never rewrites a reviewed decision.
 - 409 on a stale version or a reused command id with a different payload;
 - every decision is appended to `identity_decisions`.
 
-Confirming a candidate↔account pair creates a link. Undo ends that link only
-when no current fact on the account cites the candidate's source and was
-recorded after linking. Otherwise the suggestion moves to
-`reallocation_review` and the facts are listed, never silently moved.
+Confirming a candidate↔account pair creates a link, only while the candidate's
+evidence may still be associated (the P2.4 admission rights rule). Undo ends
+the suggestion's link (a P2.3 confirmed link, or a P2.4 twin link made when a
+confirmed same-campus listing joined an admitted account) only when no current
+fact on the account cites the *linked* candidate's source and was recorded
+after linking. Otherwise the suggestion moves to `reallocation_review` and the
+facts are listed, never silently moved.
 """
 
 import hashlib
@@ -36,6 +39,8 @@ from app.auth.service import Actor
 from app.core.clock import Clock
 from app.core.errors import Conflict, InvalidRequest, NotFound
 from app.core.request_context import current_request_id
+from app.core.settings import Settings
+from app.discovery import rights
 from app.discovery.models import DiscoveryCandidate
 from app.resolution import matcher
 from app.resolution.models import CandidateAccountLink, IdentityDecision, IdentitySuggestion
@@ -49,6 +54,7 @@ TRANSITIONS: dict[str, dict[str, str]] = {
     "defer": {"pending": "deferred", "undone": "deferred"},
     "undo": {"confirmed": "undone", "distinct": "undone", "deferred": "undone", "reallocation_review": "undone"},
 }
+RECOMPUTED = OPEN  # statuses whose explanation the resolver keeps current (a reviewer decides on it next)
 
 
 @dataclass
@@ -141,15 +147,16 @@ def run_resolution(db: Session, *, actor: Actor, clock: Clock) -> ResolutionRepo
             left, right = right, left
         left_id = uuid.UUID(left.ref[2:])
         right_id = uuid.UUID(right.ref[2:])
-        if right.ref[0] == "a" and (left_id, right_id) in linked:
-            continue
+        # A linked pair never gets a new suggestion (e.g. a P2.4 admission's own account), but a reviewed one is still
+        # compared so later changes on either side are flagged for a reviewer.
+        is_linked = right.ref[0] == "a" and (left_id, right_id) in linked
         report.pairs_considered += 1
         match = matcher.compare(left, right)
         outcomes[match.resolution] += 1
         if right.ref[0] == "c" and right_id < left_id:
             left_id, right_id = right_id, left_id
         _store(db, org, now, candidates, left_id, right_id if right.ref[0] == "c" else None,
-               right_id if right.ref[0] == "a" else None, match, report)  # fmt: skip
+               right_id if right.ref[0] == "a" else None, match, report, may_insert=not is_linked)  # fmt: skip
     report.outcomes = dict(sorted(outcomes.items()))
     management._audit(
         db,
@@ -174,6 +181,8 @@ def _store(
     account_id: uuid.UUID | None,
     match: matcher.Match,
     report: ResolutionReport,
+    *,
+    may_insert: bool = True,
 ) -> None:
     left, right = candidates[left_id], candidates.get(right_candidate_id) if right_candidate_id else None
     evidence = sorted(str(c.source_record_id) for c in (left, right) if c is not None and c.source_record_id)
@@ -188,9 +197,9 @@ def _store(
     existing = db.scalar(select(IdentitySuggestion).where(pair_filter).with_for_update())
     revisions = (left.revision, right.revision if right else None)
     if existing is None:
-        if match.resolution not in STORED:
+        if match.resolution not in STORED or not may_insert:
             return
-        db.execute(
+        inserted = db.execute(
             insert(IdentitySuggestion)
             .values(
                 id=uuid.uuid4(),
@@ -221,28 +230,41 @@ def _store(
                 if right_candidate_id
                 else IdentitySuggestion.existing_account_id.is_not(None),
             )  # fmt: skip
-        )
-        report.created += 1
+            .returning(IdentitySuggestion.id)
+        ).scalar()
+        if inserted is None:  # a concurrent run inserted the same pair first
+            report.unchanged += 1
+        else:
+            report.created += 1
         return
-    same_evidence = (existing.left_revision, existing.right_revision) == revisions
-    if existing.status not in ("pending", "deferred"):
+    # The candidate revisions miss account-side changes (name, locality, aliases), so a fresh comparison that explains
+    # the pair differently is a change of evidence too.
+    same_evidence = (
+        (existing.left_revision, existing.right_revision) == revisions
+        and existing.reason_codes == list(match.reason_codes)
+        and existing.features == match.features
+    )
+    if existing.status not in RECOMPUTED:
         if not same_evidence and existing.evidence_changed_at is None:
             existing.evidence_changed_at = now  # reviewed decisions are never rewritten; flag for a reviewer
             report.evidence_changed_on_reviewed += 1
         else:
             report.unchanged += 1
         return
-    if same_evidence and existing.reason_codes == list(match.reason_codes):
+    if same_evidence:
         report.unchanged += 1
         return
     existing.left_revision, existing.right_revision = revisions
     existing.features, existing.reason_codes = match.features, list(match.reason_codes)
     existing.evidence_source_record_ids = evidence
+    existing.evidence_changed_at = None  # the explanation shown to the next reviewer is current again
     existing.version += 1
     existing.updated_at = now
     if match.resolution in STORED:
         existing.resolution = match.resolution
         report.recomputed += 1
+    elif existing.status == "undone":
+        report.recomputed += 1  # a reversed human decision stays open for a human; the new reasons say why
     else:
         existing.status = "superseded"  # new evidence says distinct: the open suggestion no longer applies
         report.superseded += 1
@@ -297,6 +319,20 @@ def held_facts(
     return [str(r) for r in rows]
 
 
+def decision_evidence(suggestion: IdentitySuggestion) -> dict[str, Any]:
+    """What the reviewer decided on: the explanation as stored when the command was accepted (labels only)."""
+    return {
+        "suggestion_version": suggestion.version,
+        "algorithm_version": suggestion.algorithm_version,
+        "resolution": suggestion.resolution,
+        "reason_codes": list(suggestion.reason_codes),
+        "features": suggestion.features,
+        "left_revision": suggestion.left_revision,
+        "right_revision": suggestion.right_revision,
+        "evidence_changed_at": suggestion.evidence_changed_at.isoformat() if suggestion.evidence_changed_at else None,
+    }
+
+
 def decide(
     db: Session,
     *,
@@ -307,6 +343,7 @@ def decide(
     action: Action,
     expected_version: int,
     reason: str,
+    settings: Settings,
 ) -> DecisionResult:
     account_service._require(actor, Capability.MUTATE)
     org = actor.organization_id
@@ -351,6 +388,18 @@ def decide(
         .with_for_update()
     )
     if action == "confirm_same_campus" and suggestion.existing_account_id is not None:
+        candidate = db.scalar(
+            select(DiscoveryCandidate).where(
+                DiscoveryCandidate.organization_id == org, DiscoveryCandidate.id == suggestion.left_candidate_id
+            )
+        )
+        refusal = (
+            "candidate_not_found"
+            if candidate is None
+            else rights.association_refusal(db, candidate, now, settings.environment, settings)
+        )
+        if refusal is not None:  # a source that cannot legally stay associated never gets a lasting link
+            raise Conflict(f"cannot link: {refusal}; a new permitted observation is required")
         taken = db.scalar(
             select(CandidateAccountLink.id).where(
                 CandidateAccountLink.organization_id == org,
@@ -368,8 +417,13 @@ def decide(
         db.flush()
         link_id = link.id
     elif action == "undo" and active is not None:
-        candidate = db.get(DiscoveryCandidate, suggestion.left_candidate_id)
-        held = held_facts(db, org, active, candidate.source_record_id if candidate else None)
+        # The linked listing, not the suggestion's left side: a P2.4 twin link may belong to the right candidate.
+        linked = db.scalar(
+            select(DiscoveryCandidate).where(
+                DiscoveryCandidate.organization_id == org, DiscoveryCandidate.id == active.candidate_id
+            )
+        )
+        held = held_facts(db, org, active, linked.source_record_id if linked else None)
         link_id = active.id
         if held:
             next_status = "reallocation_review"  # never move or orphan evidence silently
@@ -405,16 +459,21 @@ def decide(
             reviewed_at=now,
             decision_reason=reason,
             updated_at=now,
+            # The resolver keeps open suggestions current, so the reviewer decided on the current explanation;
+            # a later change of evidence is flagged again by the next run. An undo keeps any pending flag.
+            **({"evidence_changed_at": None} if prior in OPEN else {}),
         )  # fmt: skip
         .execution_options(synchronize_session=False)
     )
     if updated.rowcount != 1:  # type: ignore[attr-defined]
         raise Conflict("the suggestion changed since you loaded it; reload and decide again")
+    evidence = list(suggestion.evidence_source_record_ids)
     decision = IdentityDecision(
         organization_id=org, suggestion_id=suggestion.id, command_id=command_id, action=action,
         actor_user_id=actor.user_id, prior_status=prior, next_status=next_status, expected_version=expected_version,
         reason=reason, payload_digest=digest, held_fact_ids=held, link_id=link_id, reverses_decision_id=reverses,
-        request_id=current_request_id(), recorded_at=now,
+        request_id=current_request_id(), recorded_at=now, evidence_source_record_ids=evidence,
+        evidence_json=decision_evidence(suggestion),
     )  # fmt: skip
     db.add(decision)
     management._audit(
@@ -424,7 +483,7 @@ def decide(
         "identity.decision",
         suggestion.id,
         {"action": action, "prior_status": prior, "next_status": next_status, "held_facts": len(held),
-         "link_id": str(link_id) if link_id else None},
+         "link_id": str(link_id) if link_id else None, "evidence_source_record_ids": evidence},
         target_type="identity_suggestion",
     )  # fmt: skip
     try:

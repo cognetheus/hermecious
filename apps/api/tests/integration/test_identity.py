@@ -27,8 +27,16 @@ from app.main import close_app, create_app
 from app.resolution import service
 from app.resolution.models import CandidateAccountLink, IdentityDecision, IdentitySuggestion
 from tests.integration.auth_helpers import add_organization, add_user, db, logged_in, mutation_headers
+from tests.integration.test_discovery_live import reviewed
 
 OSM, CSV = "osm_overpass_schools", "operator_seed_csv"
+
+
+@pytest.fixture(autouse=True)
+def osm_reviewed(app: FastAPI) -> None:
+    """The OSM listings staged here stand for rows observed under the owner's ADR-013 review: confirming a
+    candidate-to-account link re-checks the provider's rights, exactly as P2.4 admission does."""
+    app.state.settings = reviewed(app.state.settings)
 
 
 def make_actor(app: FastAPI, name: str = "Identity Org", email: str = "owner@identity.example",
@@ -101,7 +109,7 @@ def decide(
     with db(app) as session:
         return service.decide(session, actor=actor, clock=app.state.clock, suggestion_id=suggestion_id,
                               command_id=command_id or uuid.uuid4(), action=action, expected_version=version,
-                              reason=reason)  # fmt: skip
+                              reason=reason, settings=app.state.settings)  # fmt: skip
 
 
 def suggestions(app: FastAPI, actor: Actor | None = None) -> list[IdentitySuggestion]:
@@ -251,11 +259,20 @@ def test_identity_06_confirm_via_api_is_audited_idempotent_and_keeps_provenance(
     assert count(app, IdentityDecision) == 1 and count(app, CandidateAccountLink) == 1
     assert count(app, ActionAudit, action_type="identity.decision") == 1
     with db(app) as session:
+        decision = session.scalar(select(IdentityDecision))
+        assert decision is not None and decision.evidence_json is not None
+        assert decision.evidence_source_record_ids == row.evidence_source_record_ids == [str(source_of(app, cand))]
+        assert decision.evidence_json["reason_codes"] == ["name_exact", "same_locality"]
+        assert (decision.evidence_json["suggestion_version"], decision.evidence_json["left_revision"]) == (1, 1)
+        assert decision.evidence_json["features"] == row.features
+    with db(app) as session:
         link = session.scalar(select(CandidateAccountLink))
         assert link is not None and (link.candidate_id, link.account_id, link.unlinked_at) == (cand, acct, None)
     assert count(app, SourceRecord) == sources_before and count(app, DiscoveryCandidate) == 1
     detail = client.get(f"/api/v1/identity/suggestions/{row.id}").json()
     assert [d["action"] for d in detail["decisions"]] == ["confirm_same_campus"]
+    assert detail["decisions"][0]["evidence_source_record_ids"] == [str(source_of(app, cand))]
+    assert detail["decisions"][0]["evidence"]["reason_codes"] == ["name_exact", "same_locality"]
     assert detail["buying_authority"] == "unknown" and detail["right"]["kind"] == "account"
 
 
@@ -405,12 +422,13 @@ def test_identity_09_malicious_and_long_names_are_inert_and_concurrent_runs_do_n
     stage(app, actor, OSM, "node/513", "Fixture Twin School", locality="Garden Town")
     stage(app, actor, CSV, "seed-514", "Fixture " + "Very Long Name " * 15)
     errors: list[BaseException] = []
+    reports: list[service.ResolutionReport] = []
     barrier = threading.Barrier(3)
 
     def run() -> None:
         try:
             barrier.wait(timeout=10)
-            resolve(app, actor)
+            reports.append(resolve(app, actor))
         except BaseException as exc:  # noqa: BLE001  # asserted below
             errors.append(exc)
 
@@ -422,6 +440,11 @@ def test_identity_09_malicious_and_long_names_are_inert_and_concurrent_runs_do_n
     assert errors == []
     rows = suggestions(app)
     assert len(rows) == 1 and rows[0].reason_codes == ["name_exact", "same_locality"]
+    assert sum(r.created for r in reports) == 1  # a run that lost the insert race does not report a creation
+    with db(app) as session:
+        audited = [a.details_json["created"] for a in session.scalars(
+            select(ActionAudit).where(ActionAudit.action_type == "identity.resolution_run"))]  # fmt: skip
+    assert sorted(audited) == [0, 0, 1]
     assert count(app, Account) == 0 and count(app, CandidateAccountLink) == 0
     blob = str([(r.features, r.reason_codes) for r in rows])
     assert "DROP" not in blob and "Ignore" not in blob and "Fixture" not in blob
@@ -467,3 +490,143 @@ def test_identity_01_reviewed_decisions_survive_later_source_revisions(app: Fast
     assert (after.status, after.version, after.reason_codes) == ("confirmed", 2, row.reason_codes)
     assert after.evidence_changed_at == clock.now()  # flagged for a reviewer; the human decision is not rewritten
     assert count(app, IdentityDecision) == 1
+
+
+# --- Audit follow-ups (G08: F061-F064) ----------------------------------------------------------------------------
+
+
+def test_audit_undo_of_a_twin_link_holds_facts_from_the_linked_listing(app: FastAPI, clock: FixedClock) -> None:
+    """P2.4 joins a confirmed same-campus listing to an admitted account with a link carrying the suggestion id.
+    Undo must check the source of the listing that link belongs to (it may be the right candidate)."""
+    actor = make_actor(app)
+    stage(app, actor, OSM, "node/520", "Fixture Twin Cedar School", locality="Gulberg")
+    stage(app, actor, OSM, "way/520", "Fixture Twin Cedar School", locality="Gulberg")
+    resolve(app, actor)
+    (row,) = suggestions(app)
+    assert row.right_candidate_id is not None
+    left, right = row.left_candidate_id, row.right_candidate_id
+    decide(app, actor, row.id, "confirm_same_campus", 1)  # two listings, one campus: no account link yet
+    acct = account(app, actor, "Fixture Twin Cedar School", locality="Gulberg")
+    with db(app) as session:  # what runs.review_candidate writes: accept_new of `left`, then the twin join of `right`
+        admitted = CandidateAccountLink(
+            organization_id=actor.organization_id,
+            candidate_id=left,
+            account_id=acct,
+            suggestion_id=None,
+            linked_by=actor.user_id,
+            linked_at=clock.now(),
+        )
+        twin = CandidateAccountLink(
+            organization_id=actor.organization_id,
+            candidate_id=right,
+            account_id=acct,
+            suggestion_id=row.id,
+            linked_by=actor.user_id,
+            linked_at=clock.now(),
+        )
+        session.add_all([admitted, twin])
+        session.commit()
+        admitted_id, twin_id = admitted.id, twin.id
+    clock.advance(timedelta(minutes=5))
+    from_twin = fact_from(app, actor, acct, source_of(app, right))
+    from_left = fact_from(app, actor, acct, source_of(app, left))  # the still-linked listing: never held
+
+    held = decide(app, actor, row.id, "undo", 2)
+    assert (held.suggestion.status, held.held_fact_ids, held.link_id) == (
+        "reallocation_review", [str(from_twin)], twin_id,
+    )  # fmt: skip
+    with db(app) as session:
+        still = session.get(CandidateAccountLink, twin_id)
+        assert still is not None and still.unlinked_at is None  # nothing moved or orphaned silently
+        management.correct_fact(session, actor=actor, clock=app.state.clock, account_id=acct, fact_id=from_twin,
+                                reason="Re-checked; not from the unlinked listing",
+                                data=management.FactInput(claim_type="campus_count", value={"count": 1},
+                                                          verification_status="hypothesis", confidence_label="unknown",
+                                                          observed_at=app.state.clock.now()))  # fmt: skip
+    clock.advance(timedelta(minutes=5))
+    undone = decide(app, actor, row.id, "undo", 3)
+    assert (undone.suggestion.status, undone.held_fact_ids) == ("undone", [])  # the left listing's fact is no hold
+    with db(app) as session:
+        ended = session.get(CandidateAccountLink, twin_id)
+        kept = session.get(CandidateAccountLink, admitted_id)
+        assert ended is not None and ended.unlinked_at is not None and ended.unlinked_by == actor.user_id
+        assert kept is not None and kept.unlinked_at is None  # the other listing's admission is untouched
+        assert session.get(AccountFact, from_left) is not None
+
+
+def test_audit_confirming_a_link_rechecks_source_rights(
+    app: FastAPI, app_settings: Settings, clock: FixedClock
+) -> None:
+    actor = make_actor(app)
+    stage(app, actor, OSM, "node/521", "Fixture Rights School", locality="Shadman")
+    account(app, actor, "Fixture Rights School", locality="Shadman")
+    resolve(app, actor)
+    (row,) = suggestions(app)
+    assert row.existing_account_id is not None
+    app.state.settings = app_settings  # the owner withdrew the OSM review
+    with pytest.raises(Conflict, match="cannot link: provider_disabled"):
+        decide(app, actor, row.id, "confirm_same_campus", 1)
+    app.state.settings = reviewed(app_settings)
+    clock.advance(timedelta(days=31))  # past the 30-day OSM provenance retention
+    with pytest.raises(Conflict, match="cannot link: source_rights_expired"):
+        decide(app, actor, row.id, "confirm_same_campus", 1)
+    assert count(app, CandidateAccountLink) == 0 and count(app, IdentityDecision) == 0
+    (after,) = suggestions(app)
+    assert (after.status, after.version) == ("pending", 1)
+    assert decide(app, actor, row.id, "mark_distinct", 1).suggestion.status == "distinct"  # no link: still allowed
+
+
+def test_audit_undone_suggestions_are_recomputed_and_changes_are_flagged_again(app: FastAPI, clock: FixedClock) -> None:
+    actor = make_actor(app)
+    stage(app, actor, OSM, "node/522", "Fixture Garrison Grammar", locality="Cantt")
+    account(app, actor, "Fixture Garrison Grammar", locality="Cantt")
+    resolve(app, actor)
+    (row,) = suggestions(app)
+    assert row.reason_codes == ["name_exact", "same_locality"]
+    decide(app, actor, row.id, "confirm_same_campus", 1)
+    clock.advance(timedelta(hours=1))
+    stage(app, actor, OSM, "node/522", "Fixture Garrison Grammar", locality="Gulberg")  # re-observed elsewhere
+    assert resolve(app, actor).evidence_changed_on_reviewed == 1
+    flagged_at = clock.now()
+    decide(app, actor, row.id, "undo", 2)
+    (undone,) = suggestions(app)
+    assert (undone.status, undone.evidence_changed_at) == ("undone", flagged_at)  # undo keeps the pending flag
+
+    clock.advance(timedelta(hours=1))
+    report = resolve(app, actor)
+    assert report.recomputed == 1
+    (fresh,) = suggestions(app)
+    assert (fresh.status, fresh.version, fresh.evidence_changed_at) == ("undone", 4, None)
+    assert "different_locality" in fresh.reason_codes and fresh.features["locality"] != row.features["locality"]
+    assert fresh.left_revision == 2
+
+    decide(app, actor, row.id, "confirm_same_campus", 4)
+    with db(app) as session:
+        latest = session.scalar(
+            select(IdentityDecision).order_by(IdentityDecision.recorded_at.desc(), IdentityDecision.id.desc())
+        )
+        assert latest is not None and latest.evidence_json is not None
+        assert "different_locality" in latest.evidence_json["reason_codes"]  # what this reviewer actually saw
+    clock.advance(timedelta(hours=1))
+    stage(app, actor, OSM, "node/522", "Fixture Garrison Grammar", locality="Cantt")  # changes again
+    assert resolve(app, actor).evidence_changed_on_reviewed == 1  # flagged again, not only the first time
+    (again,) = suggestions(app)
+    assert (again.status, again.evidence_changed_at) == ("confirmed", clock.now())
+
+
+def test_audit_account_side_changes_flag_a_reviewed_suggestion(app: FastAPI, clock: FixedClock) -> None:
+    actor = make_actor(app)
+    stage(app, actor, OSM, "node/523", "Fixture Ravi Public School", locality="Shahdara")
+    acct = account(app, actor, "Fixture Ravi Public School", locality="Shahdara")
+    resolve(app, actor)
+    (row,) = suggestions(app)
+    decide(app, actor, row.id, "confirm_same_campus", 1)
+    clock.advance(timedelta(hours=1))
+    with db(app) as session:  # the account, not the listing, changes
+        management.patch(session, actor=actor, clock=app.state.clock, account_id=acct, expected_version=1,
+                         locality="Model Town")  # fmt: skip
+    report = resolve(app, actor)
+    assert (report.evidence_changed_on_reviewed, report.unchanged) == (1, 0)
+    (after,) = suggestions(app)
+    assert (after.status, after.version, after.evidence_changed_at) == ("confirmed", 2, clock.now())
+    assert after.reason_codes == row.reason_codes  # a reviewed decision is flagged, never rewritten
