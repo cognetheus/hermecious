@@ -34,7 +34,7 @@ The blueprint requires that a crash between a transaction commit and dispatch ne
 ## Consequences
 
 - One queue authority, which is backed up with the database. The work queue survives Redis loss.
-- Polling adds up to a 2s latency when Redis is down; it is near-immediate when Redis is up.
+- Polling adds up to a 2s latency when Redis is down; it is near-immediate when Redis is up. *(Not true of the current code: see the 2026-12 amendment below.)*
 - The worker no longer depends on Redis to start or to be healthy. The P0.2 recovery checks were updated: a Redis outage keeps the worker healthy, and a Postgres outage makes it unhealthy.
 - Before migrations are applied, the worker waits without heartbeating (unhealthy) instead of crash-looping.
 - RQ (ADR-009) remains a dependency, and `app/workers/tracing.py` is dormant. Re-introducing RQ needs a new ADR that keeps Postgres authoritative.
@@ -43,3 +43,12 @@ The blueprint requires that a crash between a transaction commit and dispatch ne
 
 - **Code:** revert to the previous worker image. Durable rows stay intact. Old workers do not know the `jobs` table, so pending jobs wait (fail closed) rather than being lost.
 - **Data:** never delete pending or dead jobs. A downgrade of `0006` on data-bearing databases needs the queue to be drained or exported first.
+
+## Amendment (proposed, awaiting owner) — 2026-12 audit
+
+This section records where the code differs from the text above. It changes no decision and is not binding until the owner accepts it.
+
+- **Wake-up latency (corrects Consequences, bullet 2).** Only the worker loop publishes outbox events; no producer notifies Redis after its commit. An idle worker in `BLPOP` is woken only by another worker's publish or by its own 2s timeout, so pickup latency is up to the poll interval whether or not Redis is up. Redis gives no latency benefit in the current topology beyond waking other idle workers. A best-effort post-commit `LPUSH` on the producer side (failures ignored, the outbox row still authoritative) would deliver the intended benefit; that is an open option, not implemented.
+- **Claims (refines Decision 3).** The runner claims one job at a time, immediately before running it, up to 5 per loop iteration, instead of a batch up front. With ADR-025 allowing jobs longer than one lease, a batch claimed up front could expire behind a long first job and be reclaimed and run twice.
+- **Publisher placement (refines Decision 4 and 5).** The loop publishes the outbox after it has run its jobs, and the first failed delivery ends that loop's publishing (the rest of the batch is released untouched). A Redis that accepts connections but never answers therefore costs at most one socket timeout per loop and cannot hold up claims or the heartbeat.
+- **Registry (Decision 6).** Later ADRs added allowlisted types; [job-outbox.md](../contracts/job-outbox.md) lists the current registry.

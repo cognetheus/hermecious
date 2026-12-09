@@ -71,7 +71,7 @@ Accept or reject, with a reason, `expected_version` and an idempotency key.
 ### 8. Durability
 
 `research.run` v1 job and outbox, committed with the run.
-- **Per-source effects** are idempotent: one observation per `(run, source)`, and claims unique on `(observation, type, span)`.
+- **Per-source effects** are idempotent: one observation per `(run, source)`, and claims unique on `(observation, type, rule, span)` (`uq_research_claims_span_rule`; the rule was added to the key by migration `0019`).
 - **The terminal state** is written under the fenced job completion.
 - **Cancellation** is cooperative and checked before each source.
 - **Failure handling:** errors retry up to 3 attempts, after which the run is `failed`.

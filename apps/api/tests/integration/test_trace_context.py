@@ -1,4 +1,11 @@
-"""A7: request IDs propagate into worker jobs and never leak between jobs (real Redis)."""
+"""Dormant-module coverage: the RQ `TracingMixin` in `app/workers/tracing.py` (real Redis).
+
+Since P1.5 (ADR-011) the worker process runs the Postgres `JobRunner`, not RQ, so this file is NOT the A7 evidence
+for production worker correlation. That evidence is in `tests/integration/test_jobs.py`
+(`test_runner_binds_the_enqueuing_request_id_for_exactly_one_job`,
+`test_a_failing_job_does_not_leak_its_request_id_into_the_next_job`). This file keeps the dormant module honest
+until an ADR removes or revives it.
+"""
 
 import json
 import uuid
