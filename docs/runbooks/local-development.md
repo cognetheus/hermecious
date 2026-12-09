@@ -73,13 +73,16 @@ What to expect:
 - **Postgres or Redis down:** `/health/ready` returns 503 and `/health/live` stays 200. Recovery is automatic once the dependency returns.
 - **Redis down:** the worker stays `healthy` and keeps processing jobs by polling Postgres (ADR-011); only wake-ups are slower.
 - **Postgres down:** the worker becomes `unhealthy` (its queue is unreachable) and recovers when Postgres returns.
-- **Worker process crash:** `restart: unless-stopped` restarts it, and it registers under a fresh name.
+- **Worker process crash:** `restart: unless-stopped` restarts it. The new process runs under a fresh worker id and first deletes the old heartbeat file, so the previous process's heartbeat never vouches for it.
 
 ## Troubleshooting
 
 - **`bind: address already in use`:** another process holds the port. Set `HERMECIOUS_API_PORT` or `HERMECIOUS_WEB_PORT` in `.env` to a free port, then run `docker compose up -d`.
-- **`refusing to start: missing or invalid settings: NAME`:** the api or worker received an empty or malformed `DATABASE_URL` or `REDIS_URL`. Compose builds both from `.env`, so check `POSTGRES_*` there. The message names the setting but never prints its value.
-- **Worker `unhealthy`:** run `docker compose exec worker python -m app.workers.healthcheck`. It prints `not registered`, `broker unreachable (<ErrorClass>)` or `no fresh heartbeat`.
+- **api or worker exits at startup with the JSON log event `config.invalid`:** a required setting is missing or invalid, and the process exits 1. `context.settings` lists the offending setting names (for example `DATABASE_URL`, `REDIS_URL`, `HERMECIOUS_ENV`, `HERMECIOUS_ALLOWED_ORIGINS`) but never their values ([`observability.md`](observability.md)). Compose builds `DATABASE_URL` and `REDIS_URL` from `.env`, so for those check `POSTGRES_*` there. Read it with `docker compose logs api` or `docker compose logs worker`.
+- **Worker `unhealthy`:** run `docker compose exec worker python -m app.workers.healthcheck`. It prints one of:
+  - `unhealthy: no recent runner heartbeat`: the runner loop is not running or is stalled. This is also what a worker that exited at startup shows, because it never wrote a heartbeat: check its logs for `config.invalid`, and for `worker.schema_not_ready` (migrations not applied, see [`jobs.md`](jobs.md)).
+  - `unhealthy: queue database unreachable (<ErrorClass>)`: Postgres, the queue authority (ADR-011), cannot be reached. Redis is not checked.
+  - `unhealthy: missing or invalid settings: NAMES`: the health check's own settings are invalid (rare, since the worker would normally have exited first).
 - **`Docker daemon is not reachable`:** start Docker Desktop or the Docker service.
 
 ## Destructive cleanup (deletes all local data)

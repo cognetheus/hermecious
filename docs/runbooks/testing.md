@@ -4,14 +4,14 @@
 
 ```sh
 bash scripts/check.sh                   # everything; CI runs exactly this
-bash scripts/check.sh --no-integration  # skip Docker integration tests (summary says NOT RUN)
+bash scripts/check.sh --no-integration  # skip the Docker integration tests and the browser e2e (summary says NOT RUN for both)
 ```
 
 `check.sh` runs every step even after a failure, prints a PASS/FAIL summary and exits non-zero if any step failed. Never treat a run with `NOT RUN` steps as a full pass.
 
 | Step | Command (run by `check.sh`) |
 |---|---|
-| Repo baseline | `scripts/verify-setup.sh`, `scripts/verify-setup.test.sh`, `shellcheck scripts/*.sh`, `docker compose config` |
+| Repo baseline | `scripts/verify-setup.sh`, `scripts/verify-setup.test.sh`, ShellCheck 0.9.0 on `scripts/*.sh` (pinned image, see below), `docker compose config` |
 | API install | `uv sync --locked` (fails if `uv.lock` is stale) |
 | API lint, format and types | `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy` (strict) |
 | API unit and contract tests | `uv run pytest tests/unit tests/contracts` (no database) |
@@ -20,16 +20,19 @@ bash scripts/check.sh --no-integration  # skip Docker integration tests (summary
 | API integration tests | `scripts/test-integration.sh` |
 | Browser e2e | `scripts/test-e2e.sh` (disposable full stack, Playwright Chromium desktop + mobile, restart check) |
 
-Prerequisites: `uv` 0.7.9, Node 22, Docker with Compose v2, `shellcheck`, `openssl`. CI (`.github/workflows/ci.yml`) installs the same versions and runs `bash scripts/check.sh`.
+Prerequisites: `uv` 0.7.9, Node 22, Docker with Compose v2, `openssl`, and for the browser e2e also `python3`, `curl` and `npx` (`scripts/test-e2e.sh`). CI (`.github/workflows/ci.yml`, `ubuntu-24.04`) pins `uv` 0.7.9 with Python 3.13, Node 22.23.4 and the Playwright 1.64.1 system dependencies, then runs `bash scripts/check.sh`. Docker, Compose, `openssl`, `python3` and `curl` come from the runner image and are not pinned.
+
+ShellCheck is pinned in `check.sh` itself: it runs the `koalaman/shellcheck:v0.9.0` image by digest (read-only mount, no network), so local runs and CI use the same version. A host `shellcheck` is not used, because versions disagree on codes (0.9 reports SC2317 where 0.10+ reports SC2329). To change the version, update `shellcheck_version` and the digest together in `check.sh`.
 
 ## Test layout
 
 | Path | What | Needs |
 |---|---|---|
-| `apps/api/tests/unit/` | Pure logic: settings, clock, worker heartbeat | nothing |
-| `apps/api/tests/contracts/` | HTTP and schema contracts: health envelope, Alembic owns the schema, linear and reversible migration chain | nothing |
-| `apps/api/tests/integration/` | Real Postgres and Redis: migrations, readiness, worker registration | the disposable stack |
-| `apps/web/tests/` | Web route contracts (Vitest, node environment) | nothing |
+| `apps/api/tests/unit/` | Pure logic: settings and committed configuration, clock, worker health, policies, matchers, extractors, composers, the conversation simulator scenarios | nothing |
+| `apps/api/tests/contracts/` | HTTP and schema contracts: health and error envelopes, request correlation, route protection, Alembic owns the schema | nothing |
+| `apps/api/tests/integration/` | Real Postgres and Redis: migrations, jobs and outbox, auth, and every feature module's API (accounts through WhatsApp, release and conversations) | the disposable stack |
+| `apps/web/tests/` | Web unit and route tests (Vitest) | nothing |
+| `apps/web/e2e/` | Playwright browser specs, run by `scripts/test-e2e.sh` | the disposable full stack |
 
 API tests live beside the Python project. A repo-root `tests/` stays reserved for cross-app suites (E2E and evals, from P7 and P10).
 

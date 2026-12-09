@@ -73,7 +73,34 @@ expect "malformed line fails" 1 "is not KEY=VALUE"
 fresh_copy
 # Header assembled from parts so this file never matches the scanner itself.
 printf '%s\n' "-----BEGIN ""RSA PRIVATE KEY-----" >"$dest/deploy-notes.txt"
-expect "private key in an addable file fails" 1 "FAIL  credential-like content in: deploy-notes.txt"
+# The report names the file only; the matching key line must never be echoed.
+expect "private key in an addable file fails without echoing it" 1 \
+  "FAIL  credential-like content in: deploy-notes.txt" "PRIVATE KEY"
+
+fresh_copy
+grep -vxF '.env' "$dest/.gitignore" >"$dest/.gitignore.new" && mv "$dest/.gitignore.new" "$dest/.gitignore"
+expect "missing .env ignore rule fails" 1 "FAIL  not git-ignored: .env"
+
+fresh_copy
+echo "# HERMECIOUS_WHATSAPP_APP_SECRET=0123456789abcdef0123456789abcdef" >>"$dest/.env.example"
+expect "commented-out secret value fails without echoing it" 1 \
+  "FAIL  .env.example secret HERMECIOUS_WHATSAPP_APP_SECRET must be empty, even commented out" "0123456789abcdef"
+
+fresh_copy
+echo "#POSTGRES_PASSWORD=hunter2-commented" >>"$dest/.env.example"
+expect "commented-out secret without a space fails" 1 \
+  "FAIL  .env.example secret POSTGRES_PASSWORD must be empty, even commented out" "hunter2-commented"
+
+fresh_copy
+echo "# DATABASE_URL=postgresql://app:pw-commented@db:5432/app" >>"$dest/.env.example"
+expect "commented-out URL credentials fail" 1 \
+  "FAIL  .env.example DATABASE_URL embeds credentials in a URL, even commented out" "pw-commented"
+
+fresh_copy
+sed 's/^HERMECIOUS_WHATSAPP_TEST_RECIPIENTS=$/HERMECIOUS_WHATSAPP_TEST_RECIPIENTS=+923001234567/' \
+  "$dest/.env.example" >"$dest/.env.example.new" && mv "$dest/.env.example.new" "$dest/.env.example"
+expect "personal-data test recipients value fails without echoing it" 1 \
+  "FAIL  .env.example secret HERMECIOUS_WHATSAPP_TEST_RECIPIENTS must be empty" "923001234567"
 
 fresh_copy
 rm "$dest/AGENTS.md"

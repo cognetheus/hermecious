@@ -28,8 +28,10 @@ for f in README.md AGENTS.md EXECUTION_LEDGER.md \
 done
 
 # 2. .env.example declares names only: KEY=VALUE lines, no duplicates,
-#    empty secret values, no credentials embedded in URLs.
-secret_name='(PASSWORD|SECRET|TOKEN|PRIVATE_KEY|API_KEY|ENCRYPTION_KEY)'
+#    empty secret values, no credentials embedded in URLs. Commented-out
+#    assignments ("# KEY=VALUE") get the secret and URL checks too, and
+#    personal-data variables (RECIPIENTS) must stay empty like secrets.
+secret_name='(PASSWORD|SECRET|TOKEN|PRIVATE_KEY|API_KEY|ENCRYPTION_KEY|RECIPIENTS)'
 url_with_credentials='://[^/@[:space:]]*:[^/@[:space:]]*@'
 if [ -f .env.example ]; then
   example_failures=$failures
@@ -37,7 +39,24 @@ if [ -f .env.example ]; then
   n=0
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
-    case "$line" in '' | '#'*) continue ;; esac
+    case "$line" in
+      '') continue ;;
+      '#'*)
+        # A commented assignment is still committed text: no secret values.
+        commented=$(printf '%s\n' "$line" | sed -nE 's/^#[[:space:]]*([A-Z][A-Z0-9_]*=.*)$/\1/p')
+        if [ -n "$commented" ]; then
+          key=${commented%%=*}
+          value=${commented#*=}
+          if printf '%s\n' "$key" | grep -Eq "$secret_name" && [ -n "$value" ]; then
+            fail ".env.example secret $key must be empty, even commented out (line $n)"
+          fi
+          if printf '%s\n' "$value" | grep -Eq "$url_with_credentials"; then
+            fail ".env.example $key embeds credentials in a URL, even commented out (line $n)"
+          fi
+        fi
+        continue
+        ;;
+    esac
     if ! printf '%s\n' "$line" | grep -Eq '^[A-Z][A-Z0-9_]*='; then
       fail ".env.example line $n is not KEY=VALUE"
       continue
