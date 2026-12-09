@@ -19,6 +19,7 @@ def make_engine(database_url: str) -> Engine:
         pool_size=5,
         max_overflow=5,
         connect_args={"connect_timeout": CONNECT_TIMEOUT_SECONDS},
+        hide_parameters=True,  # bound values (message bodies, contact data) never enter exception text
     )
 
 

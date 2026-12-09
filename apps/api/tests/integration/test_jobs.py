@@ -14,7 +14,7 @@ import redis.exceptions
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from redis import Redis
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.accounts.models import AccountAuditSnapshot, ActionAudit
@@ -445,6 +445,52 @@ def test_retries_are_bounded_and_errors_are_sanitized(
     logs = json.dumps(json_logs())
     assert "job-secret-value" not in logs and "hunter2" not in logs
     assert "unexpected_error" in logs
+
+
+BODY = "SENTINEL-JOB-BODY Assalam o alaikum, fee details please"
+FAILING_STATEMENTS = {
+    # Postgres quotes the failing row in DETAIL; SQLAlchemy appends the bound parameters.
+    "check_violation": (
+        "CREATE TEMP TABLE probe_bodies (body text NOT NULL CHECK (length(body) < 10));"
+        " INSERT INTO probe_bodies (body) VALUES (:body)",
+        "23514",
+    ),
+    # The driver quotes the rejected input in the primary message.
+    "data_error": ("SELECT CAST(:body AS integer)", "22P02"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FAILING_STATEMENTS))
+def test_unexpected_database_error_in_a_job_logs_no_row_values(
+    app: FastAPI,
+    org: Org,
+    factory: sessionmaker[Session],
+    clock: FixedClock,
+    monkeypatch: pytest.MonkeyPatch,
+    json_logs: Logs,
+    case: str,
+) -> None:
+    """F012: a real Postgres error carrying a message body reaches `job.unexpected_error` without the body."""
+    statement, sqlstate = FAILING_STATEMENTS[case]
+
+    def handler(db: Session, ctx: registry.JobContext, payload: registry.NoopPayload) -> dict[str, Any]:
+        for part in statement.split("; "):
+            db.execute(text(part), {"body": BODY} if ":body" in part else {})
+        return {"ok": True}
+
+    spec = registry.JobSpec(
+        "diagnostic.flaky", 1, registry.NoopPayload, handler, max_attempts=3, environments=frozenset({"test"})
+    )
+    monkeypatch.setitem(registry.REGISTRY, ("diagnostic.flaky", 1), spec)
+    job_id = enqueue_flaky(app, org, key=f"db-error-{case}")
+    assert [o.status for o in make_runner(factory, clock).run_once()] == ["retry_wait"]
+    assert job_row(app, job_id).last_error_class == "unexpected_error"
+    entries = json_logs()
+    assert "SENTINEL-JOB-BODY" not in json.dumps(entries) and "Assalam" not in json.dumps(entries)
+    [unexpected] = [e for e in entries if e["event"] == "job.unexpected_error"]
+    trace = unexpected["error"]["traceback"]
+    assert f"sqlstate={sqlstate}" in trace and "[database error text withheld]" in trace
+    assert "[parameters" not in trace and "DETAIL" not in trace
 
 
 # --- JOB-09 ------------------------------------------------------------------------------------------------

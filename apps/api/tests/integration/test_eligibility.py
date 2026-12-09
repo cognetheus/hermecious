@@ -71,11 +71,17 @@ def record(client: TestClient, csrf: str, contact: str, **over: Any) -> Any:
 
 
 def review(
-    client: TestClient, csrf: str, contact: str, permission: str, version: int = 1, decision: str = "verified"
+    client: TestClient,
+    csrf: str,
+    contact: str,
+    permission: str,
+    version: int = 1,
+    decision: str = "verified",
+    reason: str = "Signed form checked against the register",
 ) -> Any:
     body = {
         "decision": decision,
-        "reason": "Signed form checked against the register",
+        "reason": reason,
         "expected_version": version,
         "idempotency_key": key(),
     }
@@ -84,8 +90,10 @@ def review(
     )
 
 
-def revoke(client: TestClient, csrf: str, contact: str, permission: str, version: int) -> Any:
-    body = {"reason": "Office asked us to stop", "expected_version": version, "idempotency_key": key()}
+def revoke(
+    client: TestClient, csrf: str, contact: str, permission: str, version: int, reason: str = "Office asked us to stop"
+) -> Any:
+    body = {"reason": reason, "expected_version": version, "idempotency_key": key()}
     return client.post(
         f"/api/v1/contacts/{contact}/permissions/{permission}/revoke", json=body, headers=mutation_headers(csrf)
     )
@@ -539,6 +547,50 @@ def test_elig_09_csrf_rbac_tenancy_evidence_attacks_and_masking(
         )
     for secret in ("0000000101", "000 0000101", "FORM-SYN-0001", "FORM-SYN-0099"):
         assert secret not in dump, secret
+
+
+@pytest.mark.parametrize(
+    ("review_reason", "revoke_reason", "leaks"),
+    [
+        (
+            "Called the office on 0300 000 0101 to confirm the form",
+            "Principal rang from (042) 3500 0102 asking us to stop",
+            ["000 0101", "3500 0102"],
+        ),
+        (
+            "Confirmed with +92 (0)300 0000103 before verifying",
+            "Admin on 0092 300 0000104 and 0300.000.0105 asked us to stop",
+            ["0000103", "0000104", "000.0105"],
+        ),
+    ],
+)
+def test_elig_09_review_and_revoke_reasons_keep_no_phone_number(
+    app: FastAPI,
+    client: TestClient,
+    org: Org,
+    operator: str,
+    owner: tuple[TestClient, str],
+    review_reason: str,
+    revoke_reason: str,
+    leaks: list[str],
+) -> None:
+    """Free-text reasons are typed by people; spaced, bracketed and dotted numbers never reach review history."""
+    _campaign, account, _offer = approved(app, client, org, operator)
+    contact = add_contact(client, operator, account).json()["id"]
+    permission = record(client, operator, contact).json()["permission_id"]
+    assert review(owner[0], owner[1], contact, permission, reason=review_reason).status_code == 201
+    assert revoke(client, operator, contact, permission, 2, reason=revoke_reason).status_code == 201
+    with db(app) as session:
+        stored = session.execute(
+            select(ContactPermission.review_reason, ContactPermission.revoke_reason).where(
+                ContactPermission.id == uuid.UUID(permission)
+            )
+        ).one()
+        audits = " ".join(str(row) for row in session.execute(text("SELECT details_json FROM action_audits")))
+    assert "[REDACTED_PHONE]" in stored.review_reason and "[REDACTED_PHONE]" in stored.revoke_reason
+    for leak in leaks:
+        assert leak not in stored.review_reason and leak not in stored.revoke_reason, leak
+        assert leak not in audits, leak
 
 
 # --- ELIG-10 ----------------------------------------------------------------------------------------------------
