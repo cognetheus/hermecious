@@ -55,6 +55,13 @@ test("CAMPAIGN-10 operator plans a fixture campaign: preview, approve for drafti
   await page.getByRole("button", { name: "Pause campaign" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Status: paused" })).toBeVisible();
   await expect(candidates.getByRole("button", { name: "Approve for drafting" })).toHaveCount(0);
+
+  // The campaign audit is visible, and the approval history survives the exclusion.
+  const audit = page.getByRole("list", { name: "Campaign audit" });
+  await expect(audit.getByText(/: created by/)).toBeVisible();
+  await expect(audit.getByText(/: candidate approved by/)).toBeVisible();
+  await expect(audit.getByText(/: candidate excluded by/)).toBeVisible();
+  await expect(audit.getByText(/: pause by/)).toBeVisible();
 });
 
 test("CAMPAIGN-10 observer reads the campaign without controls", async ({ page }) => {
@@ -62,6 +69,8 @@ test("CAMPAIGN-10 observer reads the campaign without controls", async ({ page }
   await openCampaign(page);
   await expect(page.getByText(NOTICE)).toBeVisible();
   await expect(page.getByRole("button")).toHaveCount(0);
+  await expect(page.getByRole("form", { name: "Edit targeting" })).toHaveCount(0);
+  await expect(page.getByRole("list", { name: "Campaign audit" }).getByText(/: candidate approved by/)).toBeVisible();
 });
 
 test("CAMPAIGN-10 paused campaign and its decisions survive an api/web restart @after-restart", async ({ page }) => {

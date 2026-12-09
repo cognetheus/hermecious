@@ -3,7 +3,9 @@
 import { useRouter } from "next/navigation";
 import { type FormEvent, useState } from "react";
 
+import { targetFromForm } from "../../lib/campaigns";
 import { errorMessage, postJson } from "../../lib/mutate";
+import TargetFields from "./target-fields";
 
 export default function NewCampaign({ offers }: { offers: { id: string; code: string }[] }) {
   const router = useRouter();
@@ -12,15 +14,15 @@ export default function NewCampaign({ offers }: { offers: { id: string; code: st
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    const decisions = ["contact_now", "investigate"].filter((d) => form.get(`decision-${d}`) === "on");
+    const district = String(form.get("district") ?? "").trim();
     setPending(true);
     try {
       const result = await postJson("/api/v1/campaigns", {
         name: String(form.get("name") ?? ""),
         offer_id: String(form.get("offer_id") ?? ""),
         mode: String(form.get("mode") ?? "live"),
-        rules: { decisions: decisions.length ? decisions : ["contact_now"] },
-        budgets: { approvals_per_day: Number(form.get("approvals_per_day") ?? 10) },
+        ...(district ? { district } : {}),
+        ...targetFromForm(form),
       });
       if (result.ok) {
         router.push(`/campaigns/${(result.data as { id: string }).id}`);
@@ -53,17 +55,11 @@ export default function NewCampaign({ offers }: { offers: { id: string; code: st
           <option value="fixture">fixture (synthetic test data only)</option>
         </select>
       </p>
-      <fieldset>
-        <legend>Target decisions (Lahore schools only)</legend>
-        <input id="decision-contact_now" name="decision-contact_now" type="checkbox" defaultChecked />{" "}
-        <label htmlFor="decision-contact_now">contact now (research priority)</label>{" "}
-        <input id="decision-investigate" name="decision-investigate" type="checkbox" />{" "}
-        <label htmlFor="decision-investigate">investigate</label>
-      </fieldset>
       <p>
-        <label htmlFor="campaign-approvals">Approvals per day (local planning budget, max 10)</label>{" "}
-        <input id="campaign-approvals" name="approvals_per_day" type="number" min={0} max={10} defaultValue={10} />
+        <label htmlFor="campaign-district">District label (optional; does not filter: use localities)</label>{" "}
+        <input id="campaign-district" name="district" maxLength={160} />
       </p>
+      <TargetFields prefix="new-" />
       <button type="submit" disabled={pending}>
         Create campaign
       </button>{" "}

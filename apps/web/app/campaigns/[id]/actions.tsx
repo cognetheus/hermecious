@@ -1,11 +1,12 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { type FormEvent, useMemo, useState } from "react";
 
-import type { PreviewItem } from "../../../lib/campaigns";
+import { type Budgets, type PreviewItem, targetFromForm, type TargetRules } from "../../../lib/campaigns";
 import { newKey } from "../../../lib/discovery";
 import { errorMessage, postJson } from "../../../lib/mutate";
+import TargetFields from "../target-fields";
 
 function useRun() {
   const router = useRouter();
@@ -86,9 +87,12 @@ export function Lifecycle({ campaignId, status, mode }: { campaignId: string; st
         </button>
       ) : null}{" "}
       {status === "draft" || status === "active" ? (
-        <button type="button" disabled={pending} onClick={() => act("pause")}>
-          Pause campaign
-        </button>
+        <>
+          <button type="button" disabled={pending} onClick={() => act("pause")}>
+            Pause campaign
+          </button>
+          {mode === "fixture" ? " (a paused fixture campaign cannot approve or draft again; only cancel remains)" : ""}
+        </>
       ) : null}{" "}
       {status !== "cancelled" ? (
         <button type="button" disabled={pending} onClick={() => act("cancel")}>
@@ -99,6 +103,39 @@ export function Lifecycle({ campaignId, status, mode }: { campaignId: string; st
         {message}
       </span>
     </p>
+  );
+}
+
+export function EditCampaign({ campaignId, rules, budgets }: { campaignId: string; rules: TargetRules; budgets: Budgets }) {
+  const { message, pending, run } = useRun();
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await run(async () => {
+      // The edit applies to the campaign revision current now; a concurrent change gives 409 (reload).
+      const current = await fetch(`/api/v1/campaigns/${campaignId}`, { cache: "no-store" });
+      const { revision } = (await current.json()) as { revision: number };
+      return postJson(
+        `/api/v1/campaigns/${campaignId}`,
+        { expected_revision: revision, ...targetFromForm(form), repin_offer: form.get("repin_offer") === "on" },
+        "PATCH",
+      );
+    }, "Campaign updated (approved members whose rules or offer changed are now stale)");
+  }
+  return (
+    <form onSubmit={submit} aria-label="Edit targeting">
+      <TargetFields prefix="edit-" rules={rules} budgets={budgets} />
+      <p>
+        <input id="edit-repin" name="repin_offer" type="checkbox" />{" "}
+        <label htmlFor="edit-repin">Re-pin the offer&apos;s current published revision</label>
+      </p>
+      <button type="submit" disabled={pending}>
+        Save targeting
+      </button>{" "}
+      <span role="status" aria-live="polite">
+        {message}
+      </span>
+    </form>
   );
 }
 

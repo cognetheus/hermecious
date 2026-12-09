@@ -2,7 +2,7 @@
 
 import threading
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -134,6 +134,9 @@ def test_campaign_01_draft_campaign_pins_the_published_offer_and_is_audited(
     with db(app) as session:
         audit = session.scalar(select(ActionAudit).where(ActionAudit.action_type == "campaign.created"))
         assert audit is not None and audit.details_json["offer_revision_id"] == body["offer_revision_id"]
+    (entry,) = body["audit"]  # the audit is visible in the campaign detail, not only written
+    assert entry["action_type"] == "campaign.created" and entry["details"]["mode"] == "live"
+    assert entry["actor"] and entry["recorded_at"]
     unpublished = org_offer_draft(app, org)
     assert new_campaign(client, operator, unpublished).status_code == 409
 
@@ -434,3 +437,178 @@ def test_campaign_09_auth_scope_injection_and_zero_sends(app: FastAPI, client: T
     with db(app) as session:  # P4.3 adds contact/permission tables (ADR-022); campaigns create no rows there
         assert session.scalar(text("SELECT count(*) FROM contacts")) == 0
         assert session.scalar(text("SELECT count(*) FROM contact_permissions")) == 0
+
+
+# --- audit G11 ----------------------------------------------------------------------------------------------------
+
+
+def member_of(view: dict[str, Any], account: uuid.UUID) -> dict[str, Any]:
+    found: dict[str, Any] = next(m for m in view["members"] if m["account_id"] == str(account))
+    return found
+
+
+def archive_account(app: FastAPI, account: uuid.UUID) -> None:
+    owner = TestClient(app, raise_server_exceptions=False)
+    csrf = logged_in(owner, "owner@r.example")
+    version = owner.get(f"/api/v1/accounts/{account}").json()["version"]
+    archived = owner.post(
+        f"/api/v1/accounts/{account}/archive", json={"expected_version": version}, headers=mutation_headers(csrf)
+    )
+    assert archived.status_code == 200, archived.text
+
+
+def test_campaign_08_pause_source_expiry_and_account_archive_block_drafting(
+    app: FastAPI, client: TestClient, org: Org, operator: str, clock: FixedClock
+) -> None:
+    johar, offer = ready(app, client, org, operator)
+    paused = new_campaign(client, operator, offer).json()
+    assert approve(client, operator, paused, item(preview(client, paused["id"]), johar)).status_code == 200
+    fresh = member_of(client.get(f"/api/v1/campaigns/{paused['id']}").json(), johar)
+    assert fresh["stale"] == [] and fresh["drafting_blocked"] is False
+    member = member_of(transition(client, operator, paused["id"], "pause").json(), johar)
+    assert member["stale"] == [] and member["drafting_blocked"] is True  # the pause alone blocks drafting
+
+    campaign = new_campaign(client, operator, offer).json()
+    assert approve(client, operator, campaign, item(preview(client, campaign["id"]), johar)).status_code == 200
+    clock.advance(timedelta(days=60))  # the cited research source's rights lapse
+    client.cookies.clear()
+    logged_in(client, "operator@r.example")
+    expired = member_of(client.get(f"/api/v1/campaigns/{campaign['id']}").json(), johar)
+    assert "evidence_changed" in expired["stale"] and expired["drafting_blocked"] is True
+    clock.advance(timedelta(days=-60))
+    client.cookies.clear()
+    logged_in(client, "operator@r.example")
+    assert member_of(client.get(f"/api/v1/campaigns/{campaign['id']}").json(), johar)["drafting_blocked"] is False
+    archive_account(app, johar)
+    archived = member_of(client.get(f"/api/v1/campaigns/{campaign['id']}").json(), johar)
+    assert archived["stale"] == ["account_archived"] and archived["drafting_blocked"] is True
+
+
+def test_campaign_audit_trail_is_visible_and_keeps_approval_history_after_exclusion(
+    app: FastAPI, client: TestClient, org: Org, operator: str, clock: FixedClock
+) -> None:
+    johar, offer = ready(app, client, org, operator)
+    campaign = new_campaign(client, operator, offer).json()
+    clock.advance(timedelta(minutes=1))
+    assert approve(client, operator, campaign, item(preview(client, campaign["id"]), johar)).status_code == 200
+    clock.advance(timedelta(minutes=1))
+    excluded = client.post(
+        f"/api/v1/campaigns/{campaign['id']}/candidates/{johar}/exclude",
+        json={"reason": "Owner said call +92 300 1234567 first", "idempotency_key": key()},
+        headers=mutation_headers(operator),
+    )
+    assert excluded.status_code == 200, excluded.text
+    assert excluded.json()["notice"] == NOTICE and excluded.json()["contact_authorized"] is False
+    clock.advance(timedelta(minutes=1))
+    view = transition(client, operator, campaign["id"], "pause").json()
+    assert [a["action_type"] for a in view["audit"]] == [
+        "campaign.pause",
+        "campaign.candidate_excluded",
+        "campaign.candidate_approved",
+        "campaign.created",
+    ]
+    approved_entry = view["audit"][2]
+    assert approved_entry["details"]["account_id"] == str(johar) and approved_entry["actor"] == "operator user"
+    assert approved_entry["details"]["contact_authorized"] is False
+    excluded_entry = view["audit"][1]
+    assert "1234567" not in str(excluded_entry) and "[REDACTED_PHONE]" in excluded_entry["details"]["reason"]
+    assert member_of(view, johar)["stage"] == "excluded"  # the row keeps only the latest decision; the audit keeps both
+    client.cookies.clear()
+    logged_in(client, "observer@r.example")
+    assert len(client.get(f"/api/v1/campaigns/{campaign['id']}").json()["audit"]) == 4  # every role reads it
+
+
+def test_campaign_whitespace_padded_text_is_validated_after_collapsing(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:
+    johar, offer = ready(app, client, org, operator)
+    assert new_campaign(client, operator, offer, name="  x  ").status_code == 422  # was a 500 (DB check)
+    assert new_campaign(client, operator, offer, district="    ").status_code == 422
+    created = new_campaign(client, operator, offer, name="  Lahore    pilot  ", district=" Gulberg   III ")
+    assert created.status_code == 201, created.text
+    campaign = created.json()
+    assert (campaign["name"], campaign["district"]) == ("Lahore pilot", "Gulberg III")
+    row = item(preview(client, campaign["id"]), johar)
+    assert row["qualifies"] is True  # district is a label only (ADR-020 amendment): a Johar Town school still qualifies
+    padded = client.post(
+        f"/api/v1/campaigns/{campaign['id']}/candidates/{johar}/approve",
+        json={
+            "expected_revision": campaign["revision"],
+            "item_digest": row["item_digest"],
+            "idempotency_key": key(),
+            "reason": "a   ",
+        },
+        headers=mutation_headers(operator),
+    )
+    assert padded.status_code == 422  # was a misleading 409 "decided concurrently"
+    renamed = client.patch(
+        f"/api/v1/campaigns/{campaign['id']}",
+        json={"expected_revision": campaign["revision"], "name": " y  "},
+        headers=mutation_headers(operator),
+    )
+    assert renamed.status_code == 422
+    short = client.post(
+        f"/api/v1/campaigns/{campaign['id']}/candidates/{johar}/exclude",
+        json={"reason": "  b   ", "idempotency_key": key()},
+        headers=mutation_headers(operator),
+    )
+    assert short.status_code == 422
+    assert count(app, CampaignAccount) == 0 and count(app, CampaignDailyUsage) == 0
+
+
+def test_campaign_05_preview_limit_and_expired_gate_bind_approval_and_activation(
+    app: FastAPI, client: TestClient, clock: FixedClock
+) -> None:
+    team = Team(app, "lv")
+    accounts = team.schools(30)
+    csrf = logged_in(client, "operator@lv.example")
+    run = create_eval(client, csrf, seed="gate").json()
+    for row in eval_detail(client, run["id"])["item_list"]:
+        judge(client, csrf, run["id"], row, "supported")
+    assert finalize_eval(client, csrf, run["id"]).json()["state"] == "PASSED"
+    offer = publish_offer(app, team)  # type: ignore[arg-type]
+    assess(client, csrf, accounts[0], offer)
+    assess(client, csrf, accounts[1], offer)
+    live = new_campaign(
+        client,
+        csrf,
+        offer,
+        mode="live",
+        rules={"decisions": ["investigate", "contact_now"]},
+        budgets={"preview_limit": 1},
+    ).json()
+    view = preview(client, live["id"])
+    first, second = item(view, accounts[0]), item(view, accounts[1])
+    assert first["qualifies"] is True and (second["qualifies"], second["reasons"]) == (False, ["beyond_preview_limit"])
+    refused = approve(client, csrf, live, second)
+    assert refused.status_code == 409 and "beyond_preview_limit" in refused.json()["error"]["message"]
+    assert count(app, CampaignAccount) == 0 and count(app, CampaignDailyUsage) == 0  # no budget consumed
+    assert approve(client, csrf, live, first).json()["stage"] == "approved_for_drafting"
+
+    clock.advance(timedelta(days=91))  # the passed evaluation is older than GATE_MAX_AGE (90 days)
+    client.cookies.clear()
+    csrf = logged_in(client, "operator@lv.example")
+    detail = client.get(f"/api/v1/campaigns/{live['id']}").json()
+    assert "evidence_quality_gate_closed" in str(detail["approval_blocked_reason"])
+    assert all(m["drafting_blocked"] for m in detail["members"])
+    assert "evidence_quality_gate_closed" in str(preview(client, live["id"])["approval_blocked_reason"])
+    blocked = approve(client, csrf, detail, item(preview(client, live["id"]), accounts[1]))
+    assert blocked.status_code == 409 and "evidence_quality_gate_closed" in blocked.json()["error"]["message"]
+    activated = transition(client, csrf, live["id"], "activate")
+    assert activated.status_code == 409 and "evidence_quality_gate_closed" in activated.json()["error"]["message"]
+    assert count(app, CampaignAccount) == 1
+
+
+def test_campaign_09_hostile_account_text_is_returned_as_literal_data(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:
+    _johar, offer = ready(app, client, org, operator)
+    hostile_name = "<img src=x onerror=alert(1)><script>alert(2)</script> School (Synthetic)"
+    hostile = plain_account(app, org, hostile_name)
+    campaign = new_campaign(client, operator, offer).json()
+    response = client.get(f"/api/v1/campaigns/{campaign['id']}/preview")
+    assert response.headers["content-type"].startswith("application/json")
+    row = item(response.json(), hostile)
+    assert row["name"] == hostile_name and row["qualifies"] is False and "unassessed" in row["reasons"]
+    assert exclude(client, operator, campaign["id"], hostile).status_code == 200
+    assert member_of(client.get(f"/api/v1/campaigns/{campaign['id']}").json(), hostile)["name"] == hostile_name

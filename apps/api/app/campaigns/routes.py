@@ -4,11 +4,12 @@ No route here sends, schedules, enrolls for messaging or records contact permiss
 """
 
 import uuid
+from collections.abc import Callable
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from app.api.dependencies import AppClock, AppSettings
@@ -22,7 +23,22 @@ from app.persistence.db import DbSession
 router = APIRouter(prefix="/api/v1/campaigns", tags=["campaigns"], dependencies=[Depends(authorize_request)])
 NO_STORE = {"Cache-Control": "no-store"}
 Key = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]{8,100}$")]
-Name = Annotated[str, Field(min_length=3, max_length=120)]
+
+
+def _collapsed(low: int, high: int) -> Callable[[str], str]:
+    """Collapse whitespace first, then check the length the database enforces (422, never a 500 or a false 409)."""
+
+    def check(value: str) -> str:
+        value = " ".join(value.split())
+        if not low <= len(value) <= high:
+            raise ValueError(f"must be {low}-{high} characters after collapsing whitespace")
+        return value
+
+    return check
+
+
+Name = Annotated[str, Field(max_length=1000), AfterValidator(_collapsed(3, 120))]
+Reason = Annotated[str, Field(max_length=2000), AfterValidator(_collapsed(3, 500))]
 
 
 class _Body(BaseModel):
@@ -33,7 +49,7 @@ class CreateBody(_Body):
     name: Name
     offer_id: uuid.UUID
     mode: Literal["live", "fixture"] = "live"
-    district: Annotated[str, Field(min_length=1, max_length=160)] | None = None
+    district: Annotated[str, Field(max_length=1000), AfterValidator(_collapsed(1, 160))] | None = None
     rules: campaign_rules.TargetRules = campaign_rules.TargetRules()
     budgets: campaign_rules.Budgets = campaign_rules.Budgets()
 
@@ -54,11 +70,11 @@ class ApproveBody(_Body):
     expected_revision: Annotated[int, Field(ge=1)]
     item_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     idempotency_key: Key
-    reason: Annotated[str, Field(min_length=3, max_length=500)] = "Reviewed: qualifies for drafting review"
+    reason: Reason = "Reviewed: qualifies for drafting review"
 
 
 class ExcludeBody(_Body):
-    reason: Annotated[str, Field(min_length=3, max_length=500)]
+    reason: Reason
     idempotency_key: Key
 
 
@@ -236,4 +252,4 @@ def exclude(
         reason=body.reason,
         idempotency_key=body.idempotency_key,
     )
-    return JSONResponse(outcome, headers=NO_STORE)
+    return JSONResponse(outcome | {"contact_authorized": False, "notice": service.NO_CONTACT_NOTICE}, headers=NO_STORE)
