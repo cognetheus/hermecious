@@ -3577,6 +3577,7 @@ ADR-035 and plan §18.6 were corrected: a regenerated draft (changed inputs) is 
 | Follow-up `5bb0051` | `status()` fails closed with `inbound_missing` when the drafted message cannot be read; new test; the mutant (guard removed) fails it |
 | Follow-up tests (this commit) | `test_auto_01_an_enabled_control_left_behind_enqueues_nothing_once_the_flag_is_off`, `test_auto_13_a_lost_submit_claim_is_terminal_and_never_raised`, and AUTO-08(c) extended (takeover and re-release **after** a dispatch: re-running the job makes no second attempt). Both survivors re-run against them: **killed** (2 failed, restored, tree clean) |
 | `bash scripts/test-integration.sh tests/integration/test_auto_replies.py` | **49 passed** |
+| `bash scripts/check.sh` on `2ff8d06` (final tree) | **All checks passed**: verify-setup 16/0, unit + contract **1001**, web 12 files / 50 tests, integration **717**, e2e **42 + 14** |
 
 ### Owner decisions (open; not self-approved; shipped default in italics) — see ADR-035
 
