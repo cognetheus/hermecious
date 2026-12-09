@@ -3,10 +3,11 @@
 - simulation: the P4.5 fake transport only; any Meta credential or ID is refused.
 - contract_test: a local fake HTTP layer, test environment only; a real access token is refused.
 - provider_test: one confirmed Meta *test* WABA/phone in a non-production environment; never a production phone.
-- production: inbound webhooks and read-only templates (P5.2/P5.3); no outbound send until P5.5.
+- production: inbound webhooks and read-only templates; a send only behind the P5.5 deploy-time live gate (ADR-030).
 """
 
 import re
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -74,6 +75,12 @@ def whatsapp_setting_error(s: "Settings") -> str | None:
         for setting, present in required:
             if present is None:
                 return setting
+        # The attestation must name a person and a real past instant; ambiguity is BLOCKED (Batch 08 §0.3).
+        if len((s.whatsapp_test_identity_confirmed_by or "").strip()) < 2:
+            return "HERMECIOUS_WHATSAPP_TEST_IDENTITY_CONFIRMED_BY"
+        confirmed_at = s.whatsapp_test_identity_confirmed_at
+        if confirmed_at is None or confirmed_at.tzinfo is None or confirmed_at > datetime.now(UTC):
+            return "HERMECIOUS_WHATSAPP_TEST_IDENTITY_CONFIRMED_AT"
         if s.whatsapp_phone_number_id in production_phone_ids(s):
             return "HERMECIOUS_WHATSAPP_PHONE_NUMBER_ID"  # pointed at a known production number
     if s.whatsapp_mode == "production":

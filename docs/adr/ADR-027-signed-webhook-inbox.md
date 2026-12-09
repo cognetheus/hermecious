@@ -47,7 +47,7 @@ They are public by design, because Meta has no session. They are the only entrie
   - **no text body** (only kind, length and a STOP flag);
   - `assignment` is `contact` or `unassigned`.
 - **`provider_service_windows`:** for a known contact, `max(prior, verified provider timestamp)`.
-- **Retention:** no raw bodies or texts are stored. Envelopes, items and observations are audit history; a purge policy is deferred to P5.4 with the inbox UI.
+- **Retention:** no raw bodies or texts are stored. Envelopes, items and observations are audit history; a purge policy is deferred to P5.4 with the inbox UI. *(Never resolved: see "Retention of webhook metadata" below.)*
 
 ### 4. Processing (`provider_inbox.process` v1, an allowlisted P1.5 job, enqueued in the receive transaction)
 
@@ -83,3 +83,22 @@ They are public by design, because Meta has no session. They are the only entrie
 - **Parked items** are replayed only through the owner's audited `POST …/inbox/requeue`.
 - **Reversible stop:** `HERMECIOUS_WHATSAPP_INBOX_PAUSED` pauses processing; receipt continues.
 - **Naming:** the unmapped quarantine reason is `webhook_unmapped`, matching the §4 taxonomy.
+
+## Amendment (proposed, awaiting owner): audit G13, 2026-12-09
+
+These describe the current code after the G13 fixes. Each one is stricter or more complete than before; none relaxes a gate.
+
+1. **Projection is a function of the observation set.** Under the projection row's lock, `inbox.project_all` folds *every* stored observation of the wamid in provider-timestamp order, with ties broken by the fixed order `unknown`, `sent`, `delivered`, `read`, `failed`. The rules in §4 still apply step by step, and the conflict reason is the last contradiction met in that order. Arrival order and worker interleaving no longer change the result: a late-arriving `sent` with an earlier timestamp cannot turn a later `failed` into `sent` (Batch 08 §P5.2.2). The conflict flag is recomputed with the status, not kept sticky.
+2. **Malformed signed bodies never become a 500.** A timestamp that is not a string or integer, is longer than 20 characters, or is outside the representable range quarantines only its item as `timestamp_invalid`. Deep nesting and over-long integers make the envelope `payload_invalid` (200). A status error code longer than 16 digits is dropped. A non-scalar `field` name is stored as its type name.
+3. **A STOP parked for its timestamp still suppresses.** For a signed, bound incoming message with a valid wamid and a keyed sender digest, quarantined only because of its timestamp, `receive` inserts the P4.3 `opt_out` suppression in the same transaction (audited, `source: whatsapp_inbound_stop_quarantined`). Nothing else is applied: no service window, thread or intent, and the item stays `quarantined` as evidence. This is the only domain write in the receive transaction besides the inbox rows and the job.
+4. **No stranded backlog.** When a job reaches its 200-item batch and items are still pending, it enqueues a continuation job (`provider_inbox.continue.<connection>.<job>`). `POST …/inbox/requeue` now enqueues a processing job whenever any item is `pending`, not only when it re-pends `failed` items, so a backlog left by a pause (the paused job is consumed) or by a dead job resumes.
+5. **Body read timeout.** The POST refuses a body not fully received within 10 s with 408 `payload_invalid` and stores nothing. Concurrent-connection limits and header/body read timeouts at the network edge are delegated to the HTTPS terminator, which the deployment must provide (runbook §1). The application sets no connection limit.
+
+### Retention of webhook metadata (record of current behaviour; open owner decision)
+
+§3 deferred "a purge policy … to P5.4 with the inbox UI". ADR-029 (P5.4) only purges the sealed inbound *text* after 90 days and keeps "the signed fact and its metadata". So today:
+
+- `provider_webhook_envelopes`, `provider_event_items` (including sender digests and masked hints), `provider_status_observations`, `provider_message_status` and `provider_inbound_messages` have **no TTL and no expiry column**;
+- statuses for wamids with no local send are kept indefinitely and reconciled only by the `(connection, wamid)` join when a send with that id exists. There is no bounded-TTL parking as Batch 08 §P5.2.2 describes.
+
+**Open owner decision:** the retention period for this metadata, and whether unmatched statuses expire. Until the owner decides, nothing is purged (keeping evidence is the safe default). No purge is implemented without that approval.

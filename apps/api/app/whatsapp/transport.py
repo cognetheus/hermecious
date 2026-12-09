@@ -1,7 +1,7 @@
 """Meta WhatsApp Cloud API transport (P5.1, ADR-026). Template messages only; one fixed official host.
 
-Nothing in the application dispatches through this module in P5.1: no route, job or campaign path reaches
-`send_template`. P5.3 adds the single guarded operator test path.
+No job or campaign path reaches `send_template`. Exactly two owner-confirmed callers do: the P5.3 operator test
+send (ADR-028) and the P5.5 gated pilot send (ADR-030), each behind its own gates.
 
 **Outcome semantics:**
 - `accepted`: Graph returned a `wamid` for the call. This is not `sent`, `delivered` or `read`; those come only
@@ -9,7 +9,8 @@ Nothing in the application dispatches through this module in P5.1: no route, job
 - `definitive_rejected`: Graph answered with an error, or the connection failed before any request bytes were
   written. Carries a typed, non-sensitive error class and a retry class.
 - `indeterminate`: the request may have reached Meta (timeout or reset after the write, a malformed or oversized
-  2xx). Never resent automatically; a person reconciles.
+  2xx, a 502/504 gateway error or a 5xx without a readable Graph error). Never resent automatically; a person
+  reconciles.
 
 Graph does not offer an idempotency key for `/messages`: application idempotency is an internal guarantee only.
 """
@@ -56,6 +57,7 @@ CATEGORIES = {
 }
 _QUOTA_CODES = frozenset({4, 17, 32, 613, 80007, 130429, 131048, 131056})
 _AUTH_CODES = frozenset({10, 190, 200})
+_GATEWAY_STATUSES = frozenset({502, 504})  # issued by a proxy after forwarding: the send may have happened
 
 
 class ProviderCallError(Exception):
@@ -133,12 +135,23 @@ def parse_send_response(operation_id: uuid.UUID, status: int, raw: bytes, now: d
         return _error(operation_id, now, "provider_auth", safe_code, False, "definitive_rejected")
     if status == 429 or code in _QUOTA_CODES:
         return _error(operation_id, now, "provider_quota", safe_code, True, "definitive_rejected")
+    if status >= 500 and (code is None or status in _GATEWAY_STATUSES):
+        # A gateway error, or a 5xx without a readable Graph error, can come after the request went upstream: Meta
+        # may have sent the message. Unknown, never retried, reconciled by a person (Batch 08 §4, §P5.1.2).
+        return _error(operation_id, now, "provider_uncertain", None, False, "indeterminate")
     if status >= 500:
         return _error(operation_id, now, "provider_transient", safe_code, True, "definitive_rejected")
     return _error(operation_id, now, "provider_bad_request", safe_code, False, "definitive_rejected")
 
 
+def _read_error_class(status: int, raw: bytes, now: datetime) -> str:
+    """Error class for a refused read-only GET. A read has no side effect, so an unreadable 5xx is just transient."""
+    mapped = parse_send_response(uuid.uuid4(), status, raw, now)
+    return "provider_transient" if mapped.outcome == "indeterminate" else (mapped.error_class or "unknown")
+
+
 _PLACEHOLDER = re.compile(r"\{\{\s*(\d+)\s*\}\}")
+_ANY_PLACEHOLDER = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
 _CURSOR = re.compile(r"[A-Za-z0-9=_-]{1,200}")
 TEMPLATE_FIELDS = "id,name,language,category,status,components"
 MAX_TEMPLATE_PAGES = 10
@@ -146,6 +159,13 @@ MAX_TEMPLATE_PAGES = 10
 
 def _placeholders(text: Any) -> int:
     return len(set(_PLACEHOLDER.findall(text))) if isinstance(text, str) else 0
+
+
+def _only_positional(text: Any) -> bool:
+    """True when every `{{...}}` is positional (`{{1}}`). A named one (`{{first_name}}`) cannot be filled here."""
+    if not isinstance(text, str):
+        return True
+    return all(re.fullmatch(r"\s*\d+\s*", inner) for inner in _ANY_PLACEHOLDER.findall(text))
 
 
 def parse_templates(raw: bytes, waba_id: str, now: datetime) -> tuple[list[TemplateDescriptor], str | None]:
@@ -169,6 +189,11 @@ def parse_templates(raw: bytes, waba_id: str, now: datetime) -> tuple[list[Templ
         body = next((c for c in components if isinstance(c, dict) and c.get("type") == "BODY"), None)
         header = next((c for c in components if isinstance(c, dict) and c.get("type") == "HEADER"), None)
         supported = all(isinstance(c, dict) for c in components)
+        if row.get("parameter_format", "POSITIONAL") != "POSITIONAL":
+            supported = False  # NAMED parameters: our contract carries positional text parameters only
+        for part in (body, header):
+            if part is not None and not _only_positional(part.get("text")):
+                supported = False  # a named or malformed placeholder would be sent unfilled
         if header is not None and header.get("format", "TEXT") != "TEXT":
             supported = False  # media headers need a media parameter we do not send
         for c in components:
@@ -314,8 +339,9 @@ class MetaCloudTransport:
             except EgressDenied:
                 raise ProviderCallError("policy_denied", "the template catalog endpoint is not allowed") from None
             if status != 200:
-                mapped = parse_send_response(uuid.uuid4(), status, raw, self._now())
-                raise ProviderCallError(mapped.error_class or "unknown", "the provider refused the template request")
+                raise ProviderCallError(
+                    _read_error_class(status, raw, self._now()), "the provider refused the template request"
+                )
             page, after = parse_templates(raw, self.connection.waba_id, self._now())
             found.extend(page)
             if after is None:
@@ -327,12 +353,18 @@ class MetaCloudTransport:
         url = f"https://{GRAPH_HOST}/{self.connection.graph_version}/{self.connection.phone_number_id}"
         try:
             status, _raw = self._http.request_json("GET", url, query={"fields": "id"}, bearer=self._token())
-        except (UpstreamUncertain, UpstreamTransient, ResponseTooLarge, EgressDenied) as exc:
+        except EgressDenied as exc:
+            return {"ok": False, "error_class": "policy_denied", "reason": exc.reason}
+        except (UpstreamUncertain, UpstreamTransient, ResponseTooLarge) as exc:
             return {"ok": False, "error_class": "provider_transient", "reason": exc.reason}
         if status == 200:
             return {"ok": True, "error_class": None}
         mapped = parse_send_response(uuid.uuid4(), status, _raw, self._now())
-        return {"ok": False, "error_class": mapped.error_class, "provider_error_code": mapped.provider_error_code}
+        return {
+            "ok": False,
+            "error_class": _read_error_class(status, _raw, self._now()),
+            "provider_error_code": mapped.provider_error_code,
+        }
 
 
 def egress_policy(connection: ProviderConnectionView) -> EgressPolicy:

@@ -526,7 +526,10 @@ def test_release_08_concurrent_confirms_send_once(app: FastAPI, world: World) ->
         (UpstreamUncertain(), "indeterminate", "provider_uncertain"),
         ((429, b'{"error": {"code": 130429, "message": "rate"}}'), "definitively_rejected", "provider_quota"),
         ((401, b'{"error": {"code": 190, "message": "token"}}'), "definitively_rejected", "provider_auth"),
-        ((500, b"{}"), "definitively_rejected", "provider_transient"),
+        ((500, b'{"error": {"code": 2, "message": "down"}}'), "definitively_rejected", "provider_transient"),
+        # G13/F141: a 5xx without a Graph error (or any 502/504) may follow a forwarded send: unknown, not rejected
+        ((500, b"{}"), "indeterminate", "provider_uncertain"),
+        ((504, b"<html>Gateway Timeout</html>"), "indeterminate", "provider_uncertain"),
     ],
 )
 def test_release_08_timeouts_and_provider_errors_are_bounded_and_never_retried(

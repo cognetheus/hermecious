@@ -59,7 +59,7 @@ export type InboundEntry = {
   seq: number;
   kind: string;
   text: string | null;
-  content: "available" | "not_retained" | "expired" | "unreadable" | "not_text";
+  content: "available" | "not_retained" | "expired" | "unreadable" | "not_text" | "empty";
   truncated: boolean;
   stop_signal: boolean;
   provenance: "verified_inbound";
@@ -121,6 +121,7 @@ export const CONTENT_LABEL: Record<InboundEntry["content"], string> = {
   expired: "Text expired under the 90-day retention policy",
   unreadable: "Text cannot be read with the current keys",
   not_text: "Attachment or unsupported message (not downloaded)",
+  empty: "Empty or invalid text payload (nothing to show)",
 };
 
 export function deliveryText(entry: OutboundEntry): string {

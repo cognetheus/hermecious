@@ -371,6 +371,22 @@ def test_inbox_06_numbers_secrets_and_markup_are_never_exposed(
     assert kept == ["wamid.SYNINBOX0603"]
 
 
+def test_inbox_06_an_empty_or_non_string_text_payload_is_labelled_empty_not_not_retained(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:
+    inbound(client, "wamid.SYNINBOX0611", body="", minutes_ago=3)  # a content key IS configured
+    inbound(client, "wamid.SYNINBOX0612", body=None, minutes_ago=2)
+    numeric = message("wamid.SYNINBOX0613", sender=STRANGER, minutes_ago=1)
+    numeric["text"] = {"body": 12345}
+    assert post(client, envelope(change(messages=(numeric,)))).json()["accepted"] == 1
+    inbound(client, "wamid.SYNINBOX0614", body="real text", minutes_ago=0.5)
+    drain(app)
+    entries = detail(client, only_thread(client)["id"])["entries"]
+    assert [(e["content"], e["text"]) for e in entries] == [
+        ("empty", None), ("empty", None), ("empty", None), ("available", "real text"),
+    ]  # fmt: skip
+
+
 # --- INBOX-07 ------------------------------------------------------------------------------------------------------
 
 

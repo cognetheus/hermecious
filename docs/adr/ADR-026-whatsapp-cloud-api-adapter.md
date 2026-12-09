@@ -24,11 +24,11 @@
 | `provider_test` | One confirmed Meta *test* WABA and phone | The production environment; a phone listed in `HERMECIOUS_WHATSAPP_PRODUCTION_PHONE_NUMBER_IDS`; a missing `…_TEST_IDENTITY_CONFIRMED_BY`/`_AT` (an operator checklist record, never inferred from names) |
 | `production` | Inbound webhooks and read-only templates (P5.2/P5.3) | Any environment other than `production`; a missing app secret or verify token |
 
-- **`HERMECIOUS_LIVE_OUTBOUND_ENABLED=true` refuses to start.** It cannot be enabled before P5.5 and is never silently ignored.
-- **`HERMECIOUS_WHATSAPP_TEST_OUTBOUND_ENABLED`** (P5.3) is valid only in `provider_test`.
+- **`HERMECIOUS_LIVE_OUTBOUND_ENABLED=true` refuses to start.** It cannot be enabled before P5.5 and is never silently ignored. *(Amended by ADR-030: see "Amendments" below.)*
+- **`HERMECIOUS_WHATSAPP_TEST_OUTBOUND_ENABLED`** (P5.3) is valid only in `contract_test` (which reaches only an injected local fake) and `provider_test`, as ADR-028 records and `app/whatsapp/config.py` enforces.
 - **`build_transport` is the only constructor, and it never elevates a mode:**
   - `simulation` → `LiveTransportForbidden`;
-  - `production` → `LiveTransportForbidden` (until P5.5);
+  - `production` → `LiveTransportForbidden` (until P5.5; amended by ADR-030, see below);
   - `contract_test` → requires an injected fake;
   - `provider_test` → the bound connection must equal the configured WABA, phone and version exactly.
 
@@ -61,7 +61,25 @@
 
 - Contract tests run fully offline.
 - The P4.5 simulator remains fake-only; its package never imports `app.whatsapp`.
-- Production outbound cannot be configured at all.
+- Production outbound cannot be configured at all. *(True until P5.5; amended by ADR-030, see below.)*
+
+## Amendments
+
+### Superseded by later ADRs (factual record of the current code, 2026-12-09)
+
+- **ADR-028 (P5.3):** `POST /api/v1/integrations/whatsapp/test-sends/{id}/confirm` sends one owner-confirmed test template in `contract_test` or `provider_test`.
+- **ADR-030 (P5.5):** in `production` mode, `build_transport` returns a read-only catalog client (`purpose="production_read"`), and a sending client (`purpose="production_send"`) only when the deploy-time live gate is open. `HERMECIOUS_LIVE_OUTBOUND_ENABLED=true` starts only with the production environment, `HERMECIOUS_WHATSAPP_MODE=production`, a build SHA, and a named approver with a timezone-aware, non-future approval time. `POST /api/v1/release/whatsapp/pilot-sends/{id}/confirm` sends under an active pilot authorization.
+
+### Amendment (proposed, awaiting owner): audit G13 fixes, 2026-12-09
+
+These make the adapter stricter. None of them opens a send path.
+
+1. **Gateway 5xx is `indeterminate`.** A 502 or 504 (any body), or another 5xx without a readable Graph `error.code`, is `indeterminate` / `provider_uncertain` and not retriable: a gateway can answer after forwarding the request, so Meta may have sent the message (Batch 08 §4 and §P5.1.2). Only a 5xx carrying a Graph error code stays `definitive_rejected` / `provider_transient`. Read-only calls (catalog, health check) still report an unreadable 5xx as `provider_transient`, because they have no side effect.
+2. **Named placeholders are unsupported.** A template is `supported` only when every BODY and HEADER `{{…}}` is positional and any reported `parameter_format` is `POSITIONAL`. The contract has no named parameter, so a `{{first_name}}` template can never be filled and is never usable.
+3. **The `provider_test` attestation must be unambiguous.** `…_TEST_IDENTITY_CONFIRMED_BY` must have at least 2 non-blank characters, and `…_TEST_IDENTITY_CONFIRMED_AT` must be timezone-aware and not in the future, matching the other human attestations (OSM review, live-outbound approval, intent gate).
+4. **Binding conflicts are typed.** `bind_connection` refuses with 409 when the organization is already bound to a different phone-number ID (it is never silently re-pointed), and maps a concurrent bind's unique-constraint violation to 409 instead of a 500. **Open owner decision:** whether an audited re-bind to a new number should exist; until then the safe default is the 409.
+5. **Health check.** An egress-policy refusal is `policy_denied` (it was `provider_transient`), the same as the catalog read.
+6. **Inbound DTOs.** `DeliveryUpdate` and `IncomingMessage` are bounded (printable provider ids of at most 256 characters, digit-only phone ids, a 64-hex keyed sender digest, a sha256 dedupe key, a code of at most 16 digits). They are not emitted: the P5.2 inbox stores the normalizer's `webhook.Item` (ADR-027).
 
 ## Rollback
 

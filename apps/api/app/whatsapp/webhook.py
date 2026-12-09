@@ -83,11 +83,13 @@ class Parsed:
 
 
 def _timestamp(value: Any, received_at: datetime) -> tuple[datetime | None, str | None]:
+    if not isinstance(value, (str, int)) or (isinstance(value, str) and len(value) > 20):
+        return None, "timestamp_invalid"  # never stringify a nested structure or a huge literal
     try:
         seconds = int(str(value))
-    except (TypeError, ValueError):
+        stamp = datetime.fromtimestamp(seconds, UTC)
+    except (TypeError, ValueError, OverflowError, OSError):  # not a number, or outside any representable date
         return None, "timestamp_invalid"
-    stamp = datetime.fromtimestamp(seconds, UTC)
     if stamp > received_at + FUTURE_TOLERANCE:
         return stamp, "timestamp_future"  # never extend a service window with a future time
     if stamp < received_at - MAX_AGE:
@@ -126,8 +128,9 @@ def _status(raw: Any, phone: str, waba: str, received_at: datetime) -> Item:
     status = data.get("status") if data.get("status") in _STATUS else "unknown"
     errors = data.get("errors")
     code = None
-    if isinstance(errors, list) and errors and isinstance(errors[0], dict) and isinstance(errors[0].get("code"), int):
-        code = str(errors[0]["code"])
+    first = errors[0] if isinstance(errors, list) and errors and isinstance(errors[0], dict) else {}
+    if isinstance(first.get("code"), int) and 0 <= first["code"] < 10**16:  # fits the stored code (16 digits)
+        code = str(first["code"])
     if wamid is None:
         problem = problem or "status_invalid"
     return Item("delivery_status", phone, waba, wamid, stamp, {"status": status, "error_code": code}, problem)
@@ -159,7 +162,7 @@ def parse(raw: bytes, received_at: datetime) -> Parsed:
     """Bounded parse of an already-verified body into per-item facts (or a quarantine reason)."""
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError):  # JSONDecodeError, an over-long integer, deep nesting
         return Parsed([], "payload_invalid")
     if not isinstance(data, dict) or data.get("object") != "whatsapp_business_account":
         return Parsed([], "object_unsupported")
@@ -188,11 +191,9 @@ def parse(raw: bytes, received_at: datetime) -> Parsed:
                 continue
             if change.get("field") != "messages":
                 counts["unsupported_fields"] += 1
-                items.append(
-                    Item(
-                        "unsupported", phone, waba, None, None, {"field": str(change.get("field"))[:64]}, "unsupported"
-                    )
-                )
+                name = change.get("field")
+                label = str(name)[:64] if name is None or isinstance(name, (str, int, float)) else type(name).__name__
+                items.append(Item("unsupported", phone, waba, None, None, {"field": label}, "unsupported"))
                 continue
             messages, statuses = value.get("messages"), value.get("statuses")
             for raw_message in messages if isinstance(messages, list) else []:

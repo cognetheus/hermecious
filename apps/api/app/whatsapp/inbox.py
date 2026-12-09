@@ -10,7 +10,8 @@ All of it commits before the 200, so a database failure becomes a 5xx and Meta r
 **Process** (worker): one pending item per transaction, claimed with `SKIP LOCKED`. The domain change and the
 processed marker commit together. Domain rows are unique on the provider message id, so a redelivery or two
 racing workers produce one logical result.
-- **Statuses:** every observation is kept; the projection never regresses, and contradictions are flagged.
+- **Statuses:** every observation is kept; the projection is recomputed from all of them in provider-timestamp
+  order, never regresses, and flags contradictions.
 - **Inbound:** sender stored only as a keyed digest; a known contact gets a verified service-window time
   (never consent); an authenticated STOP suppresses the number (P4.3); an unknown sender stays unassigned.
 """
@@ -139,6 +140,7 @@ def receive(db: Session, *, settings: Settings, now: datetime, raw: bytes, reque
             counts["duplicates"] += 1
         elif state == "quarantined":
             counts["quarantined"] += 1
+            _quarantined_stop(db, connection, item, normalized, now)
         else:
             counts["accepted"] += 1
             touched.add(connection.id)
@@ -178,6 +180,23 @@ def project(current: str | None, incoming: str) -> tuple[str, str | None]:
     return (incoming, None) if _RANK[incoming] > _RANK[current] else (current, None)
 
 
+_ORDER = {"unknown": 0, "sent": 1, "delivered": 2, "read": 3, "failed": 4}  # tie-break within one provider second
+
+
+def project_all(observations: list[tuple[str, datetime]]) -> tuple[str, str | None]:
+    """The projection as a pure function of the observation set (ADR-027 amendment, Batch 08 §P5.2.2).
+
+    Observations are folded in provider-timestamp order (ties broken by a fixed status order), so the result never
+    depends on arrival or processing order: a late-arriving, earlier `sent` cannot hide a later `failed`. The
+    conflict reason is the last contradiction met in that order.
+    """
+    status, conflict = "unknown", None
+    for incoming, _stamp in sorted(observations, key=lambda o: (o[1], _ORDER.get(o[0], 0))):
+        status, reason = project(status, incoming)
+        conflict = reason or conflict
+    return status, conflict
+
+
 def _status(db: Session, item: ProviderEventItem, now: datetime) -> None:
     assert item.provider_message_id is not None and item.provider_timestamp is not None  # noqa: S101  # quarantined otherwise
     incoming = item.normalized_json["status"]
@@ -209,22 +228,21 @@ def _status(db: Session, item: ProviderEventItem, now: datetime) -> None:
         .with_for_update()
     )
     assert row is not None  # noqa: S101
-    seen = int(
-        db.scalar(
-            select(func.count())
-            .select_from(ProviderStatusObservation)
-            .where(
+    # Under the row lock every committed observation is visible (READ COMMITTED), so the last writer projects the
+    # whole set: the result is the same whichever worker or delivery order applied the items.
+    observed = [
+        (str(o.status), o.provider_timestamp)
+        for o in db.execute(
+            select(ProviderStatusObservation.status, ProviderStatusObservation.provider_timestamp).where(
                 ProviderStatusObservation.provider_connection_id == item.provider_connection_id,
                 ProviderStatusObservation.provider_message_id == item.provider_message_id,
             )
         )
-        or 1
-    )
-    status, conflict = project(row.status, incoming)  # a fresh row starts as "unknown" (no information yet)
-    row.status, row.observations, row.updated_at, row.version = status, seen, now, row.version + 1
+    ]
+    status, conflict = project_all(observed or [(incoming, item.provider_timestamp)])
+    row.status, row.observations, row.updated_at, row.version = status, max(len(observed), 1), now, row.version + 1
     row.last_provider_timestamp = max(row.last_provider_timestamp, item.provider_timestamp)
-    if conflict:
-        row.conflict, row.conflict_reason = True, conflict
+    row.conflict, row.conflict_reason = conflict is not None, conflict
 
 
 def _inbound(
@@ -279,28 +297,36 @@ def _inbound(
             )
         )  # fmt: skip
     if n.get("stop_signal"):  # authenticated opt-out: suppress the number (P4.3); never reopened automatically
-        targets = [(n["sender_key_id"], n["sender_digest"])]
-        older = n.get("sender_older_digests") or {}
-        if contact is None and older:  # a contact stored under an older key (ADR-022 rotation) is the same person
-            contact = db.scalar(
-                select(Contact).where(
-                    Contact.organization_id == org, Contact.channel == "whatsapp",
-                    func.concat(Contact.key_id, ":", Contact.address_digest).in_(
-                        [f"{k}:{d}" for k, d in older.items()]
-                    ),
-                )
-            )  # fmt: skip
-            if contact is not None:
-                targets.append((contact.key_id, contact.address_digest))
-        for key_id, digest in targets:
-            _suppress(db, item, connection, now, contact, key_id, digest, n["sender_hint"])
+        _stop(db, connection, n, item.provider_message_id, contact, now, "whatsapp_inbound_stop")
 
 
-def _suppress(
-    db: Session, item: ProviderEventItem, connection: ProviderConnection, now: datetime, contact: Contact | None,
-    key_id: str, digest: str, hint: str,
+def _stop(
+    db: Session, connection: ProviderConnection, n: dict[str, Any], provider_message_id: str | None,
+    contact: Contact | None, now: datetime, source: str,
 ) -> None:  # fmt: skip
-    org = item.organization_id
+    """Suppress a signed opt-out under the current key and, after an ADR-022 key rotation, also under the key of a
+    contact stored with an older one (the same person)."""
+    targets = [(n["sender_key_id"], n["sender_digest"])]
+    older = n.get("sender_older_digests") or {}
+    if contact is None and older:
+        contact = db.scalar(
+            select(Contact).where(
+                Contact.organization_id == connection.organization_id, Contact.channel == "whatsapp",
+                func.concat(Contact.key_id, ":", Contact.address_digest).in_([f"{k}:{d}" for k, d in older.items()]),
+            )
+        )  # fmt: skip
+        if contact is not None:
+            targets.append((contact.key_id, contact.address_digest))
+    for key_id, digest in targets:
+        _suppress_opt_out(db, connection, provider_message_id, contact, now, source, key_id, digest, n["sender_hint"])
+
+
+def _suppress_opt_out(
+    db: Session, connection: ProviderConnection, provider_message_id: str | None, contact: Contact | None,
+    now: datetime, source: str, key_id: str, digest: str, hint: str,
+) -> None:  # fmt: skip
+    """Insert the P4.3 opt-out suppression for one signed sender digest (idempotent) and audit the first insert."""
+    org = connection.organization_id
     suppressed = db.scalar(
         insert(SuppressionEntry)
         .values(
@@ -317,10 +343,25 @@ def _suppress(
         management._audit(
             db, accountable, FixedClock(now), "contact.suppressed",
             contact.id if contact else connection.id,
-            {"reason": "opt_out", "source": "whatsapp_inbound_stop", "key_id": key_id,
-             "provider_message_id": item.provider_message_id},
+            {"reason": "opt_out", "source": source, "key_id": key_id, "provider_message_id": provider_message_id},
             target_type="contact" if contact else "provider_connection",
         )  # fmt: skip
+
+
+def _quarantined_stop(db: Session, connection: ProviderConnection, item: webhook.Item, n: dict[str, Any],
+                      now: datetime) -> None:  # fmt: skip
+    """A signed STOP parked for its timestamp still suppresses (Batch 08 §4). Nothing else about it is applied:
+    no service window, no thread, no intent; the item stays quarantined as evidence."""
+    if not (item.item_type == "incoming_message" and n.get("stop_signal") and item.provider_message_id
+            and n.get("sender_digest") and n.get("sender_key_id")):  # fmt: skip
+        return
+    contact = db.scalar(
+        select(Contact).where(
+            Contact.organization_id == connection.organization_id, Contact.channel == "whatsapp",
+            Contact.key_id == n["sender_key_id"], Contact.address_digest == n["sender_digest"],
+        )
+    )  # fmt: skip
+    _stop(db, connection, n, item.provider_message_id, contact, now, "whatsapp_inbound_stop_quarantined")
 
 
 def handle(db: Session, ctx: job_registry.JobContext, payload: Any, settings: Settings) -> dict[str, Any]:
@@ -376,13 +417,36 @@ def handle(db: Session, ctx: job_registry.JobContext, payload: Any, settings: Se
             )
             db.commit()
             failed += 1
+    if done + failed >= BATCH and _pending(db, org, connection_id):  # a large backlog: continue, never strand it
+        job_service.enqueue_job(
+            db, organization_id=org, environment=settings.environment, job_type=JOB_TYPE, schema_version=JOB_VERSION,
+            payload={"connection_id": str(connection_id)},
+            idempotency_key=f"provider_inbox.continue.{connection_id}.{ctx.job_id}", clock=FixedClock(ctx.now),
+        )  # fmt: skip
+        db.commit()
     return {"connection_id": str(connection_id), "processed": done, "failed": failed}
+
+
+def _pending(db: Session, org: uuid.UUID, connection_id: uuid.UUID) -> int:
+    return int(
+        db.scalar(
+            select(func.count())
+            .select_from(ProviderEventItem)
+            .where(
+                ProviderEventItem.organization_id == org,
+                ProviderEventItem.provider_connection_id == connection_id,
+                ProviderEventItem.processing_status == "pending",
+            )
+        )
+        or 0
+    )
 
 
 def requeue_failed(db: Session, *, actor: Actor, clock: Clock, settings: Settings) -> dict[str, int]:
     """Owner-only: put items parked as `failed` back to `pending` and enqueue processing (bounded, audited).
 
-    Processing is idempotent per logical item, so a requeue can never duplicate a message or a side effect.
+    It also resumes a `pending` backlog with no live job (a job consumed while paused, or one that died after its
+    retries). Processing is idempotent per logical item, so a requeue never duplicates a message or a side effect.
     """
     account_service._require(actor, Capability.ADMINISTER)
     org = actor.organization_id
@@ -405,12 +469,14 @@ def requeue_failed(db: Session, *, actor: Actor, clock: Clock, settings: Setting
             .where(ProviderEventItem.id.in_(ids))
             .values(processing_status="pending", error_class=None)
         )
+    pending = _pending(db, org, connection.id)
+    if pending:
         job_service.enqueue_job(
             db, organization_id=org, environment=settings.environment, job_type=JOB_TYPE, schema_version=JOB_VERSION,
             payload={"connection_id": str(connection.id)},
             idempotency_key=f"provider_inbox.requeue.{connection.id}.{int(now.timestamp() * 1000)}", clock=clock,
         )  # fmt: skip
-    management._audit(db, actor, clock, "whatsapp.inbox_requeued", connection.id, {"items": len(ids)},
-                      target_type="provider_connection")  # fmt: skip
+    management._audit(db, actor, clock, "whatsapp.inbox_requeued", connection.id,
+                      {"items": len(ids), "pending": pending}, target_type="provider_connection")  # fmt: skip
     db.commit()
     return {"requeued": len(ids)}

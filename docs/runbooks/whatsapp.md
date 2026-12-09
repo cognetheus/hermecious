@@ -1,8 +1,10 @@
 # WhatsApp Cloud API runbook (Batch 08)
 
-Decision records: ADR-026 (adapter and modes), ADR-027 (webhook), ADR-028 (test send). Contract: `docs/contracts/whatsapp.md`.
+Decision records: ADR-026 (adapter and modes), ADR-027 (webhook), ADR-028 (test send), ADR-029 (inbox), ADR-030 (go/no-go and pilot). Contract: `docs/contracts/whatsapp.md`.
 
-> **Production outreach is disabled.** `HERMECIOUS_LIVE_OUTBOUND_ENABLED=true` refuses to start, and production mode has no outbound transport. The only send in Batch 08 is a single, owner-confirmed **test** template to a registered test recipient (P5.3), and it is a **real** WhatsApp message.
+> **Production outreach is off by default.** No job or campaign sends. There are two owner-confirmed send paths, and both send **real** WhatsApp messages:
+> - **P5.3 test send (§2):** a single approved template to a registered test recipient, in `contract_test` or `provider_test` only.
+> - **P5.5 pilot (§4):** production mode has a read-only catalog client, and a sending client only when the deploy-time live gate is open. `HERMECIOUS_LIVE_OUTBOUND_ENABLED=true` refuses to start except in the production environment with `HERMECIOUS_WHATSAPP_MODE=production`, a build SHA and a named, dated approval. Each send also needs an active pilot authorization and an owner's confirm.
 
 ## 0. Default: simulation
 
@@ -17,17 +19,19 @@ Nothing to configure. `HERMECIOUS_WHATSAPP_MODE=simulation` refuses every Meta I
    - `HERMECIOUS_WHATSAPP_APP_SECRET` and `HERMECIOUS_WHATSAPP_VERIFY_TOKEN`.
 
    Never commit them, paste them into tickets, or print them.
-3. **Bind the organization (owner).** `POST /api/v1/integrations/whatsapp/connection/bind` (or the P5.3 page) binds the configured IDs to one organization; a phone belongs to exactly one organization.
-4. **Subscribe the callback** at Meta: `https://<api-host>/api/v1/integrations/whatsapp/webhook` (HTTPS), with the verify token and the `messages` field. Meta's GET challenge must answer 200.
-5. **Check:**
+3. **Bind the organization (owner).** `POST /api/v1/integrations/whatsapp/connection/bind` (or the P5.3 page) binds the configured IDs to one organization; a phone belongs to exactly one organization. An organization already bound to another phone-number ID gets 409: it is never silently re-pointed (changing an organization's bound number is an open owner decision; there is no re-bind route).
+4. **Put the callback behind an HTTPS terminator** (reverse proxy or load balancer). The API itself refuses a webhook body that is not fully received within 10 s (408). The terminator must cap concurrent connections and enforce header and body read timeouts; the application has no connection limit of its own.
+5. **Subscribe the callback** at Meta: `https://<api-host>/api/v1/integrations/whatsapp/webhook` (HTTPS), with the verify token and the `messages` field. Meta's GET challenge must answer 200.
+6. **Check:**
    - envelopes and items appear; the processor job is `provider_inbox.process`;
    - unknown senders stay unassigned;
-   - a `STOP` creates a suppression;
+   - a `STOP` creates a suppression, even when its item is quarantined for a missing or implausible timestamp;
    - nothing replies.
 
 **Stop or roll back:**
-- **Pause processing:** set `HERMECIOUS_WHATSAPP_INBOX_PAUSED=true` and restart the worker. Signed deliveries are still verified and stored, and stay `pending`. Set it back to `false` to resume; the next delivery, or a requeue, processes the backlog.
-- **Replay parked items:** items parked as `failed` (a poison payload) are replayed by an owner with `POST /api/v1/integrations/whatsapp/inbox/requeue`. It is bounded and audited, and processing is idempotent, so nothing is duplicated. Transient database errors (deadlock, lost connection) are retried automatically and never parked.
+- **Pause processing:** set `HERMECIOUS_WHATSAPP_INBOX_PAUSED=true` and restart the worker. Signed deliveries are still verified and stored, and stay `pending`; the jobs that ran during the pause are used up. To resume, set it back to `false`, restart the worker, then have an owner run the requeue below. The requeue enqueues processing whenever any item is `pending`, even with no failed items.
+- **Replay parked items:** items parked as `failed` (a poison payload) are replayed by an owner with `POST /api/v1/integrations/whatsapp/inbox/requeue`. It is bounded and audited, and processing is idempotent, so nothing is duplicated. Transient database errors (deadlock, lost connection) are retried automatically and never parked. If a processing job died after its retries, its items stay `pending`; the same requeue resumes them.
+- **Large deliveries:** one job processes at most 200 items, then enqueues a continuation job for the rest of the backlog.
 - **Refuse all deliveries:** unsubscribe at Meta, or unset `HERMECIOUS_WHATSAPP_APP_SECRET` (POST → 503, so Meta retries later).
 - **Oversized batches:** a batch over the per-delivery limits (50 entries, 50 changes, 100 items per change) is refused with 413 and nothing is stored. It is never acknowledged and silently truncated.
 

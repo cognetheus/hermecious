@@ -2,7 +2,11 @@
 
 Decision records: [ADR-026](../adr/ADR-026-whatsapp-cloud-api-adapter.md) (P5.1). P5.2 and P5.3 extend this file. Code: `apps/api/app/whatsapp/`.
 
-> **Production outreach is not enabled.** No route, job or campaign dispatches a WhatsApp message. `HERMECIOUS_LIVE_OUTBOUND_ENABLED=true` refuses to start.
+> **Production outreach is off by default.** No job or campaign dispatches a WhatsApp message. Two owner-confirmed routes can send, each behind its own gates:
+> - **P5.3** `POST …/test-sends/{id}/confirm`: an approved template to an allowlisted, consented *test* recipient, in `contract_test` or `provider_test` only ([ADR-028](../adr/ADR-028-owner-confirmed-test-send.md)).
+> - **P5.5** `POST /api/v1/release/whatsapp/pilot-sends/{id}/confirm`: only behind the deploy-time live gate and an active pilot authorization ([ADR-030](../adr/ADR-030-production-go-no-go-and-pilot-gate.md)).
+>
+> `HERMECIOUS_LIVE_OUTBOUND_ENABLED=true` refuses to start unless the environment and WhatsApp mode are both `production`, a build SHA is set, and a named approver with a timezone-aware, non-future approval time is configured.
 
 ## P5.1 types (`whatsapp-contracts-1.0`)
 
@@ -12,7 +16,7 @@ All types are strict: unknown fields are refused and every time is timezone-awar
 |---|---|---|
 | `SendIntent` | `operation_id, organization_id, provider_connection_id, purpose, recipient_ref, kind, template_name, template_language, template_components, draft_revision_digest, approval_id, policy_revision, created_at_utc, idempotency_key` | There is no phone or URL field. Parameters are plain text only |
 | `SendResult` | `outcome` (`accepted`, `definitive_rejected` or `indeterminate`), `provider_message_id`, `provider_message_status`, `provider_error_code`, `error_class`, `retriable` | `accepted` ≠ delivered |
-| `DeliveryUpdate`, `IncomingMessage` | Webhook observations | Populated in P5.2 |
+| `DeliveryUpdate`, `IncomingMessage` | Webhook observations | Bounded contract types (printable provider ids ≤256 chars, digit phone ids, a 64-hex keyed sender digest, a sha256 dedupe key). Not emitted today: the P5.2 inbox stores the normalizer's `webhook.Item` instead |
 | `TemplateDescriptor` | `waba_id, template_id, name, language, category, provider_status, components_digest, body/header_parameter_count, fetched_at_utc, source` | The provider's strings are stored as returned |
 | `ProviderConnectionView` | `connection_id, organization_id, waba_id, phone_number_id, graph_version, mode, enabled, credential_ref` | IDs are digits only |
 
@@ -29,10 +33,15 @@ All types are strict: unknown fields are refused and every time is timezone-awar
 |---|---|---|
 | 401, 403, or codes 10/190/200 | `provider_auth` | no |
 | 429, or codes 4/17/32/613/80007/130429/131048/131056 | `provider_quota` | yes |
-| 5xx | `provider_transient` | yes |
+| 502 or 504 (any body), or another 5xx without a readable Graph `error.code` | `indeterminate` (`provider_uncertain`): a gateway may have forwarded the send | **never resent** |
+| Other 5xx with a Graph error code | `provider_transient` | yes |
 | Other 4xx | `provider_bad_request` | no |
-| Malformed or oversized 2xx, or a timeout or reset after the write | `indeterminate` (`provider_uncertain`) | **never resent** |
+| Malformed or oversized 2xx (including a `messaging_product` other than `whatsapp`), or a timeout or reset after the write | `indeterminate` (`provider_uncertain`) | **never resent** |
 | Connection failed before the write | `definitive_rejected` (`provider_transient`) | yes |
+
+Read-only calls (the template catalog and `health_check`) have no side effect, so an unreadable 5xx there is reported as `provider_transient`. `health_check` is a `GET /{version}/{phone_number_id}?fields=id` that returns only `ok`, an error class and Graph's numeric code (or a fixed egress reason); an egress-policy refusal is `policy_denied`.
+
+Templates are `supported` only when every `{{…}}` placeholder in the BODY and HEADER is positional (`{{1}}`) and any reported `parameter_format` is `POSITIONAL`. A named placeholder (`{{first_name}}`) cannot be filled by this contract, so such a template is never usable for a send.
 
 ## P5.2 webhook ([ADR-027](../adr/ADR-027-signed-webhook-inbox.md))
 
@@ -43,9 +52,13 @@ All types are strict: unknown fields are refused and every time is timezone-awar
 | Bad or missing signature | 401 `webhook_signature` (nothing stored) |
 | App secret unset / storage down | 503 `webhook_not_configured` / `storage_unavailable` (Meta retries) |
 | Wrong content type / too large | 415 / 413 |
-| Signed but foreign, malformed or unmapped | 200, recorded as a quarantined envelope (no tenant data) |
+| Body not fully received within 10 s | 408 `payload_invalid` (nothing stored) |
+| Signed but foreign, malformed (including out-of-range timestamps, deep nesting or over-long integers) or unmapped | 200, recorded as a quarantined envelope or quarantined item (no tenant data). One bad item never loses its siblings |
+| A disabled connection, or one whose phone or mode no longer matches the configuration | 200, `webhook_unmapped` (nothing stored for it) |
 
-**Projected statuses:** `sent` → `delivered` → `read` (never downgraded). `failed` before delivery becomes `failed`; after delivery it is flagged `failed_after_delivered`. A success after `failed` is flagged `success_after_failed`.
+A signed STOP whose item is quarantined for its timestamp (missing, invalid, future or stale) still creates the P4.3 `opt_out` suppression at receive (audited with source `whatsapp_inbound_stop_quarantined`). Nothing else about that item is applied.
+
+**Projected statuses:** the projection is recomputed from every observation of the message, ordered by provider timestamp (ties: `sent`, `delivered`, `read`, `failed`), so it does not depend on arrival or processing order. `sent` → `delivered` → `read` (never downgraded). `failed` before delivery becomes `failed`; after delivery it is flagged `failed_after_delivered`. A success after `failed` is flagged `success_after_failed`.
 
 ## P5.3 test send ([ADR-028](../adr/ADR-028-owner-confirmed-test-send.md))
 
@@ -54,7 +67,7 @@ All routes are under `/api/v1/integrations/whatsapp`. They need a session, and C
 | Route | Roles | Result |
 |---|---|---|
 | `GET /connection` | all | mode, Graph version, bound (masked phone ID), matches configuration, kill switch, `live_outbound_enabled: false` |
-| `POST /connection/bind` | owner | binds the configured IDs |
+| `POST /connection/bind` | owner | binds the configured IDs; 409 when the phone is bound to another organization, this organization is bound to another phone, or a concurrent bind won |
 | `GET /templates` | all | Meta's catalog: status and category as returned, `fresh` (≤15 min), `usable_for_test` |
 | `POST /templates/sync` | owner | reads Meta (paginated, ≤10 pages); missing templates become `NOT_RETURNED`; 409 outside test modes |
 | `GET /test-recipients` | all | masked; consent details are hidden from observers |
@@ -89,7 +102,7 @@ All routes are under `/api/v1/inbox/whatsapp`. Only owners and operators can use
 | `POST /rebuild` (owner) | 202 `{job_id}`: the `inbox.rebuild` job recomputes threads from the source tables |
 
 **Entry shapes:**
-- **inbound:** `{type: "inbound", id, at, seq, kind, text|null, content, truncated, stop_signal, provenance: "verified_inbound"}`. `content` is one of `available`, `not_retained`, `expired`, `unreadable` or `not_text`.
+- **inbound:** `{type: "inbound", id, at, seq, kind, text|null, content, truncated, stop_signal, provenance: "verified_inbound"}`. `content` is one of `available`, `not_retained`, `expired`, `unreadable`, `not_text` or `empty` (a text message whose payload had no text, or a non-string body).
 - **test outbound:** `{type: "test_outbound", id, at, state, template, provider_message_id, error_class, delivery, statuses[{status, at, error_code, provenance: "signed_webhook"}], provenance: "provider_test"}`.
 
 ## P5.5 production go/no-go ([ADR-030](../adr/ADR-030-production-go-no-go-and-pilot-gate.md))
@@ -135,7 +148,7 @@ All routes are under `/api/v1/release/whatsapp`. Only owners and operators can r
 
 | Route | Roles | Result |
 |---|---|---|
-| `POST /api/v1/integrations/whatsapp/inbox/requeue` | owner | `{requeued: n}`: parked (`failed`) inbound items back to `pending` (at most 1,000), plus a processing job; audited |
+| `POST /api/v1/integrations/whatsapp/inbox/requeue` | owner | `{requeued: n}`: parked (`failed`) inbound items back to `pending` (at most 1,000). A processing job is enqueued whenever any item is `pending`, so a backlog left by a pause or a dead job resumes too; audited |
 
 - **Webhook:** a signed body over the item limits → **413** `payload_invalid`, nothing stored. The unmapped quarantine reason is `webhook_unmapped`.
 - **Error taxonomy:** `app/whatsapp/contracts.py` `ERROR_TAXONOMY` / `ProviderError` maps every Batch 08 §4 error class to a safe HTTP status and a retry class (`never`, `after_backoff`, `manual_investigation`). `provider_uncertain` is never retried blindly.

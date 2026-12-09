@@ -131,7 +131,7 @@ def test_intent_05_hostile_or_broken_input_never_raises_and_fails_closed() -> No
         text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 80)))
         observation = observe(text, message_id="fuzz", now=NOW)  # validated: schema, allowlist and anchoring
         assert observation.recommended_action == ACTION_FOR[observation.primary_intent]
-    for state in ("not_text", "expired", "not_retained", "unreadable"):
+    for state in ("not_text", "expired", "not_retained", "unreadable", "empty"):
         unavailable = observe("", message_id="m", now=NOW, content_state=state)
         assert (unavailable.primary_intent, unavailable.reason_codes) == ("ambiguous", [f"content_{state}"])
     for payload in ({}, {"schema_version": "intent.v2"}, json.loads('{"primary_intent": null}')):
