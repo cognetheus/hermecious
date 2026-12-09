@@ -7,7 +7,8 @@ A draft is a list of typed sentences:
 - **Questions** come from the P3.2 brief's discovery questions for unknown areas.
 
 The verifier re-checks the assembled text: sender identity, opt-out and ≤650 characters, and the absence of
-links, contact details, names, prices, timelines, guarantees, deficiency claims and insults.
+links, contact details, names, prices, timelines, guarantees, deficiency claims, insults, markup and invisible
+format characters. Patterns run on the text with format characters removed and compatibility forms folded.
 
 No model is configured, so no model output is used. Drafts are never sendable.
 """
@@ -247,28 +248,49 @@ _FORBIDDEN = [
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "email_address"),
     (re.compile(r"\+?\d[\d\s-]{6,}\d"), "phone_number"),
     (
-        re.compile(r"(?i)\b(rs\.?|pkr|rupees?|price|cost|discount|free trial|offer ends)\b|\d+\s*%"),
+        re.compile(
+            r"(?i)\b(rs\.?|pkr|rupees?|price[sd]?|pricing|costs?|discount\w*|free|free trial|offer ends|percent)\b|"
+            r"\d+\s*%|\b(rs|pkr)\.?\s*\d|"
+            r"\d[\d,.]*\s*(/\s*|(per|a|an|each)\s+)(month|year|annum|student|child|term|week|day)s?\b|"
+            r"\b(half|\d+\s*percent)\s+(off|price)\b|\b\d+\s+off\b"
+        ),
         "price_or_discount",
     ),
     (
         re.compile(
-            r"(?i)\b(guarantee\w*|within \d+|in \d+ (days?|weeks?|months?)|go[- ]live|live by|"
-            r"by (monday|next week|next month)|next month)\b"
+            r"(?i)\b(guarantee\w*|within \d+|in \d+\s*(hours?|days?|weeks?|months?)|go[- ]?live|live by|"
+            r"by (monday|next week|next month)|next month)\b|"
+            r"\b(in|within)\s+(a|an|one|two|three|four|five|six|seven|eight|nine|ten|twelve|a few|few|"
+            r"a couple of|couple of)\s+(hours?|days?|weeks?|months?)\b|"
+            r"\bby\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|tonight|"
+            r"the end of|end of|next)\b|\blive\s+(in|within|by|from)\b|\b(same|next)[- ]day\b|\bovernight\b"
         ),
         "commitment",
     ),
     (
         re.compile(
             r"(?i)\b(excel|paper[- ]based|manual(ly)?|outdated|no software|don'?t have|lack(s|ing)?|struggl\w*|"
-            r"inefficien\w*|mess|chaos)\b"
+            r"inefficien\w*|mess|chaos|spreadsheets?|registers?|ledgers?|by hand|hand[- ]?written|pen and paper|"
+            r"without (a |any )?(system|software|computer)s?|replac\w* your)\b"
         ),
         "deficiency_claim",
     ),
     (re.compile(r"(?i)\b(stupid|backward|poor|incompetent|old-fashioned)\b"), "insulting_wording"),
     (re.compile(r"\b(Mr|Mrs|Ms|Dr|Sir|Madam|Principal)\.?\s+[A-Z][a-z]+"), "personal_name"),
-    (re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f‪-‮⁦-⁩]"), "unsafe_character"),
+    (re.compile("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]"), "unsafe_character"),
+    (re.compile(r"[<>]"), "markup"),
     (re.compile(r"(?i)\b(ignore (all|previous)|system:|assistant:)"), "instruction_text"),
 ]
+
+
+def _matchable(text: str) -> str:
+    """The text the rules read: Unicode format characters (zero-width, bidi, BOM) removed, compatibility forms folded.
+
+    Without this, 'guaran<U+200B>teed' or full-width PKR letters would slip past every pattern.
+    """
+    return unicodedata.normalize("NFKC", "".join(ch for ch in text if unicodedata.category(ch) != "Cf"))
+
+
 _STATIC = {"greeting", "identity", "generic", "cta", "opt_out", "signoff"}
 
 
@@ -286,8 +308,11 @@ def verify(sentences: list[Sentence]) -> list[str]:
         problems.append("missing_opt_out")
     if len(text) > MAX_CHARS:
         problems.append("too_long")
+    if any(unicodedata.category(ch) == "Cf" for ch in text):
+        problems.append("unsafe_character")  # zero-width, bidi, BOM and other invisible format characters
+    matchable = _matchable(text)
     for pattern, code in _FORBIDDEN:
-        if pattern.search(text):
+        if pattern.search(text) or pattern.search(matchable):
             problems.append(code)
     for s in sentences:
         if s.category not in _STATIC and not s.grounding:

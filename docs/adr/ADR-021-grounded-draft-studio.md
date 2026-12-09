@@ -58,6 +58,26 @@ Each draft records the campaign, the membership, the assessment id and revision,
 
 **At read time**, the same checks plus "the cited facts are still current and usable" produce `blocked_stale` with reasons. The stored row is never rewritten.
 
+## Amendment (proposed, awaiting owner): audit G11 corrections, 2026-12-09
+
+This note records how the code behaves after the audit G11 fixes. It does not change the Status line.
+
+- **Verifier (§3) reads normalized text.** Before matching, Unicode format characters (category Cf: zero-width, bidi, BOM, word joiner) are removed and compatibility forms are folded (NFKC).
+  - The presence of any format character is itself `unsafe_character`. Drafts are `en-PK` only.
+  - `<` or `>` is `markup`.
+- **The verifier patterns are broader.**
+  - Prices: a currency next to digits (`Rs5000`), amounts per month, year, student or term, `half off`, `N percent`, and `free`.
+  - Timelines: number words (`in two weeks`, `within a few days`), `by <weekday>` or `by tomorrow`, `live in`, and `same-day`.
+  - Deficiency terms: `spreadsheets`, `registers`, `ledgers`, `by hand`, `handwritten`, `without a system`, and `replaces your`.
+  - A summary that passed P1.3 but uses such wording gives 422 `VALIDATION_FAILED` at drafting. It also fails re-verification at content approval.
+- **Observation attribution (§1).** An observation ("your public page …", "your school lists …") may cite a fact only when all of these hold:
+  - its source's provider is `first_party_website` (or a synthetic fixture page);
+  - the source is tied to this account through an admitted listing or alias provenance, not only through the fact itself.
+
+  Otherwise the draft uses the generic sentence.
+- **Locales (§2).** The API accepts the documented `roman-ur-PK` tag, so it reaches the typed `TEMPLATE_UNAVAILABLE` instead of a generic validation error.
+- **Reasons.** Regenerate and edit reasons are scrubbed of phone numbers and email addresses before they are stored, as review reasons already were.
+
 ## Consequences
 
 **Real customer drafts are impossible** until the P3.4 gate opens (EVAL-07). Fixture drafts are labelled test-only.

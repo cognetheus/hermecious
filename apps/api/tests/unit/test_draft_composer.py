@@ -135,3 +135,86 @@ def test_audit_observations_restate_only_the_exact_signal() -> None:
 def test_audit_verifier_catches_price_and_timeline_wording(text: str) -> None:
     sentences = compose([]) + [Sentence("generic", text)]
     assert {"price_or_discount", "commitment"} & set(composer.verify(sentences))
+
+
+@pytest.mark.parametrize(
+    ("summary", "problem"),
+    [
+        ("fee tracking module from Rs5000 per month", "price_or_discount"),
+        ("fee tracking at PKR.5000", "price_or_discount"),
+        ("fee tracking for 3,000 a student", "price_or_discount"),
+        ("fee tracking, half off this term", "price_or_discount"),
+        ("fee tracking, 50 percent off", "price_or_discount"),
+        ("fee tracking with a free setup", "price_or_discount"),
+        ("admissions module, live in two weeks", "commitment"),
+        ("admissions module within a few days", "commitment"),
+        ("admissions module ready by Friday", "commitment"),
+        ("fee tracking that replaces your spreadsheets", "deficiency_claim"),
+        ("attendance instead of paper registers", "deficiency_claim"),
+        ("fee records kept by hand", "deficiency_claim"),
+        ("a school office without a system", "deficiency_claim"),
+    ],
+)
+def test_audit_verifier_catches_everyday_price_timeline_and_deficiency_wording(summary: str, problem: str) -> None:
+    """An offer claim that passed P1.3 still cannot carry this wording into a draft."""
+    claims = [OfferClaim("o", "r", "c", "0" * 64, "fee_tracking", summary)]
+    assert problem in composer.verify(compose([], claims=claims))
+
+
+@pytest.mark.parametrize(
+    ("summary", "problem"),
+    [
+        ("fee tracking guaran​teed", "commitment"),
+        ("fee tracking from P​KR 5000", "price_or_discount"),
+        ("better than Ex‌cel", "deficiency_claim"),
+        ("fee tracking go⁠live soon", "commitment"),
+        ("fee tracking ﻿guaranteed", "commitment"),
+        ("fee tracking from ＰＫＲ 5000", "price_or_discount"),  # full-width letters
+    ],
+)
+def test_audit_invisible_and_compatibility_characters_cannot_hide_forbidden_words(summary: str, problem: str) -> None:
+    problems = composer.verify(compose([], claims=[OfferClaim("o", "r", "c", "0" * 64, "fee_tracking", summary)]))
+    assert problem in problems
+    if any(ch in summary for ch in "​‌⁠﻿"):
+        assert "unsafe_character" in problems
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        ("Read this a‮b carefully.", "unsafe_character"),
+        ("Zero​width text.", "unsafe_character"),
+        ("Write to admin@school.example for details.", "email_address"),
+        ("Call 0300 1234567 for details.", "phone_number"),
+        ("<script>alert(1)</script>", "markup"),
+    ],
+)
+def test_audit_verifier_rejects_unicode_privacy_and_markup(text: str, problem: str) -> None:
+    assert problem in composer.verify(compose([]) + [Sentence("cta", text)])
+
+
+def test_audit_reviewed_template_text_and_every_discovery_question_pass_the_broadened_verifier() -> None:
+    """The broadened patterns must not reject the reviewed template sentences or any P3.2 question."""
+    from app.signals.rubric import QUESTIONS  # noqa: PLC0415
+
+    for key, question in QUESTIONS.items():
+        sentences = composer.compose(
+            template_id="school_introduction_v1",
+            locale="en-PK",
+            facts=[],
+            usable=set(),
+            claims=CLAIMS,
+            questions=[(key, question)],
+            snapshot_id="snap",
+        )
+        assert composer.verify(sentences) == [], key
+    observed = [
+        fact("f1", "public_workflow_signal", {"area": "admissions", "signal": "online admission form mentioned"}),
+        fact(
+            "f2", "public_workflow_signal", {"area": "fees", "signal": "fee voucher or bank challan process described"}
+        ),
+        fact("f3", "public_workflow_signal", {"area": "reporting", "signal": "results published online"}),
+        fact("f4", "campus_count", {"count": 3}),
+    ]
+    for one in observed:
+        assert composer.verify(compose([one])) == [], one.fact_id

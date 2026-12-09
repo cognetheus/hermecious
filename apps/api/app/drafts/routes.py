@@ -29,7 +29,8 @@ class GenerateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     template_id: Template = "school_introduction_v1"
-    locale: Annotated[str, Field(pattern=r"^[a-z]{2}(-[A-Za-z]{2,5}){0,2}$")] = "en-PK"
+    # BCP 47-like tags plus the documented `roman-ur-PK`, so unreviewed locales reach the typed TEMPLATE_UNAVAILABLE.
+    locale: Annotated[str, Field(pattern=r"^(roman-)?[a-z]{2}(-[A-Za-z]{2,5}){0,2}$")] = "en-PK"
     idempotency_key: Key
 
 

@@ -31,16 +31,32 @@ from app.campaigns import service as campaign_service
 from app.campaigns.models import Campaign, CampaignAccount
 from app.core.clock import Clock
 from app.core.errors import Conflict, NotFound, Unprocessable
+from app.core.logging import scrub_text
 from app.drafts import composer
 from app.drafts.models import Draft
+from app.evaluation.service import SYNTHETIC_PROVIDERS
 from app.offers import service as offer_service
 from app.offers.models import OfferRevision
 from app.qualification import service as qualification
 from app.qualification.models import Assessment
+from app.research.service import associated_sources
 from app.signals import rubric as signal_rubric
 from app.signals import service as signal_service
 
 NOTICE = "DRAFT ONLY — NOT APPROVED FOR SENDING"
+# Observations say "your public page …" or "your school lists …": only a school's own website may back them.
+# The synthetic fixture providers stand in for one (internally authored school pages, never fetched live).
+FIRST_PARTY_PROVIDERS = frozenset({"first_party_website"}) | SYNTHETIC_PROVIDERS
+# A source tied to the account itself (admitted listing or alias provenance), not merely cited by one of its facts.
+ACCOUNT_ASSOCIATIONS = frozenset({"admitted_listing", "alias_provenance"})
+
+
+def _reason(reason: str) -> str:
+    """Free text: never keep a phone number or email in draft history (as approvals do for review reasons)."""
+    note = scrub_text(" ".join(reason.split()))
+    if not 3 <= len(note) <= 500:
+        raise Unprocessable("reason must be 3-500 characters")
+    return note
 
 
 def _membership(db: Session, org: uuid.UUID, campaign_id: uuid.UUID, account_id: uuid.UUID) -> CampaignAccount | None:
@@ -95,10 +111,41 @@ def blockers(
     return sorted(set(reasons))
 
 
+def attributable(
+    db: Session, org: uuid.UUID, account_id: uuid.UUID, facts: list[signal_rubric.EvidenceFact]
+) -> set[str]:
+    """Facts an observation may cite: backed by the school's own page and tied to this account.
+
+    - the source's provider is a first-party website (or a synthetic fixture page);
+    - the source is associated with this account through an admitted listing or alias provenance, not only
+      through the fact itself (an operator could otherwise back account A's fact with account B's website).
+
+    Anything else downgrades to the generic sentence.
+    """
+    source_ids = {uuid.UUID(f.source_id) for f in facts if f.source_id}
+    if not source_ids:
+        return set()
+    providers = {
+        source.id: source.provider
+        for source in db.scalars(
+            select(SourceRecord).where(SourceRecord.organization_id == org, SourceRecord.id.in_(source_ids))
+        )
+    }
+    associated = associated_sources(db, org, account_id)
+    return {
+        fact.fact_id
+        for fact in facts
+        if fact.source_id
+        and providers.get(uuid.UUID(fact.source_id)) in FIRST_PARTY_PROVIDERS
+        and associated.get(uuid.UUID(fact.source_id)) in ACCOUNT_ASSOCIATIONS
+    }
+
+
 def _context(db: Session, campaign: Campaign, account: Account, now: datetime) -> dict[str, Any]:
     org = campaign.organization_id
     facts, links = signal_service.evidence(db, org, account.id)
-    usable = {f.fact_id for f in facts if signal_rubric.eligibility(f, now) == "usable"}
+    eligible = {f.fact_id for f in facts if signal_rubric.eligibility(f, now) == "usable"}
+    usable = eligible & attributable(db, org, account.id, facts)
     revision = db.get(OfferRevision, campaign.offer_revision_id)
     claims = []
     if revision is not None:
@@ -327,9 +374,7 @@ def edit(
 ) -> tuple[Draft, bool]:
     """A human edit is a new immutable revision. It may only drop, reorder or swap library sentences."""
     previous = get(db, actor.organization_id, draft_id)
-    note = " ".join(reason.split())
-    if not 3 <= len(note) <= 500:
-        raise Unprocessable("reason must be 3-500 characters")
+    note = _reason(reason)
     if composer.canonical_text(edited_text) == composer.canonical_text(previous.body_text):
         raise Unprocessable("UNCHANGED: the edit is identical to the revision it starts from")
     return generate(
@@ -361,9 +406,7 @@ def regenerate(
     template_id: str | None = None,
 ) -> tuple[Draft, bool]:
     previous = get(db, actor.organization_id, draft_id)
-    note = " ".join(reason.split())
-    if not 3 <= len(note) <= 500:
-        raise Unprocessable("reason must be 3-500 characters")
+    note = _reason(reason)
     return generate(
         db,
         actor=actor,

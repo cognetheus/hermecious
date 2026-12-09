@@ -22,13 +22,15 @@ from sqlalchemy.orm import Session
 
 from app.accounts import management
 from app.accounts import service as account_service
-from app.accounts.models import Account, AccountStatus, Vertical
+from app.accounts.models import Account, AccountStatus, ActionAudit, Vertical
 from app.auth.dependencies import Capability
+from app.auth.models import User
 from app.auth.service import Actor
 from app.campaigns import rules
 from app.campaigns.models import Campaign, CampaignAccount, CampaignCommand, CampaignDailyUsage
 from app.core.clock import BUSINESS_TZ, Clock
 from app.core.errors import Conflict, InvalidRequest, NotFound
+from app.core.logging import scrub_text
 from app.evaluation import service as evaluation
 from app.offers.models import Offer, OfferRevision, OfferStatus, RevisionState
 from app.qualification import service as qualification
@@ -462,7 +464,8 @@ def approve(
         _record(db, campaign, idempotency_key, digest, outcome, now)
         db.commit()
         return outcome | {"replayed": False}
-    candidate = next((c for c in _candidates(db, campaign, now) if c.account_id == str(account_id)), None)
+    everyone = _candidates(db, campaign, now)
+    candidate = next((c for c in everyone if c.account_id == str(account_id)), None)
     if candidate is None:
         raise NotFound()
     target = rules.TargetRules.model_validate(campaign.rules_json)
@@ -473,6 +476,14 @@ def approve(
     if not result.qualifies:
         raise Conflict("not a qualifying candidate: " + ", ".join(result.reasons))
     budgets = rules.Budgets.model_validate(campaign.budgets_json)
+    # The same cap the preview applies: a qualifying account ranked past preview_limit is shown as not
+    # qualifying (`beyond_preview_limit`), so it cannot be approved either.
+    ranked = sorted(
+        (c for c in everyone if rules.evaluate(c, target, offer_rev, campaign.mode).qualifies),
+        key=lambda c: (c.name.casefold(), c.account_id),
+    )
+    if [c.account_id for c in ranked].index(candidate.account_id) >= budgets.preview_limit:
+        raise Conflict("not a qualifying candidate: beyond_preview_limit")
     if not consume_quota(db, campaign, "approval", budgets.approvals_per_day, now):
         raise Conflict("today's approval budget (Asia/Karachi day) is used up")
     assert candidate.assessment is not None  # noqa: S101  # qualifying candidates are assessed
@@ -598,6 +609,48 @@ def exclude(
 
 # --- read models --------------------------------------------------------------------------------------------------
 
+AUDIT_LIMIT = 50
+
+
+def _scrubbed(value: Any) -> Any:
+    """Audit details for display: free text never shows a phone number or email address."""
+    if isinstance(value, str):
+        return scrub_text(value)
+    if isinstance(value, dict):
+        return {k: _scrubbed(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrubbed(v) for v in value]
+    return value
+
+
+def audit_trail(db: Session, campaign: Campaign) -> list[dict[str, Any]]:
+    """The newest campaign-planning audits (create, edits, lifecycle, approvals, exclusions), newest first.
+
+    Approval history survives an exclusion here, even though the membership row keeps only the latest decision.
+    """
+    rows = db.execute(
+        select(ActionAudit, User.display_name)
+        .outerjoin(User, (User.organization_id == ActionAudit.organization_id) & (User.id == ActionAudit.actor_user_id))
+        .where(
+            ActionAudit.organization_id == campaign.organization_id,
+            ActionAudit.target_type == "campaign",
+            ActionAudit.target_id == campaign.id,
+            ActionAudit.action_type.like("campaign.%"),
+        )
+        .order_by(ActionAudit.recorded_at.desc(), ActionAudit.id)
+        .limit(AUDIT_LIMIT)
+    ).all()
+    return [
+        {
+            "action_type": audit.action_type,
+            "actor_user_id": str(audit.actor_user_id),
+            "actor": actor_name,
+            "recorded_at": audit.recorded_at.isoformat(),
+            "details": _scrubbed(audit.details_json),
+        }
+        for audit, actor_name in rows
+    ]
+
 
 def view(db: Session, campaign: Campaign, now: datetime, environment: str) -> dict[str, Any]:
     org = campaign.organization_id
@@ -624,6 +677,9 @@ def view(db: Session, campaign: Campaign, now: datetime, environment: str) -> di
     for m in members:
         stale: list[str] = []
         if m.stage == "approved_for_drafting":
+            archived = names.get(m.account_id, (None, None))[1]
+            if archived is not None and archived.status == AccountStatus.EXCLUDED:
+                stale.append("account_archived")  # P4.2 refuses drafts for archived accounts too
             if m.rules_digest != campaign.rules_digest:
                 stale.append("rules_changed")
             if m.offer_revision_id != campaign.offer_revision_id or not offer_is_current(db, campaign):
@@ -680,6 +736,7 @@ def view(db: Session, campaign: Campaign, now: datetime, environment: str) -> di
         "budgets": campaign.budgets_json,
         "usage": usage,
         "members": out_members,
+        "audit": audit_trail(db, campaign),
         "approval_blocked_reason": gate_blocker(db, campaign, environment, now),
         "notice": NO_CONTACT_NOTICE,
         "contact_authorized": False,

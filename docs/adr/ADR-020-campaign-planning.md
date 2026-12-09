@@ -60,6 +60,30 @@ Fixture campaigns exist so P4.x can be built while the real P3.4 gate is closed.
 - They take synthetic accounts only and never activate.
 - They are labelled test-only everywhere.
 
+## Amendment (proposed, awaiting owner): audit G11 corrections, 2026-12-09
+
+This note records how the code behaves after the audit G11 fixes. It does not change the Status line.
+
+- **District is a label only.** The optional `district` is stored and shown, but targeting ignores it.
+  - Only `localities_include` and `localities_exclude` filter candidates.
+  - The P1.2 `areas` table is not referenced.
+  - Open owner question: should a non-null district filter candidates (for example as an implicit locality, with reason `outside_district`)? Until the owner decides, use localities to target an area.
+- **Pause and resume.**
+  - The only way out of `paused` is `activate` (to `active`), which is live-only and re-checks the gate and the offer, or `cancel`.
+  - A paused **fixture** campaign therefore cannot approve or draft again; its only exit is `cancel`.
+  - A paused **live** campaign can be activated again once the gate is open and the offer is still published.
+  - Open owner question: should a `resume` transition (paused → draft) exist?
+- **The preview cap applies to approval too.** A qualifying account ranked past `budgets.preview_limit` (same order as the preview) is refused with 409 `beyond_preview_limit`. Before this fix, only the UI hid its Approve button.
+- **Staleness and `drafting_blocked`.**
+  - `stale` also lists `account_archived` when an approved member's account has been archived.
+  - `drafting_blocked` is true when any of these holds: the member is not `approved_for_drafting`; it is stale; the campaign is not `draft` or `active` (paused or cancelled); or the gate is closed for a live campaign (or a fixture campaign is in production).
+- **Audit trail.** The campaign detail carries `audit`: the newest 50 `campaign.*` audits, newest first, with action, actor, time and details. Free text in the details is scrubbed of phone numbers and email addresses. Approval history stays visible after an exclusion overwrites the membership row.
+- **Free-text validation.** Names, districts and reasons have their whitespace collapsed before the length check, so a padded value that would be too short gives 422.
+- **Every response carries `notice`.** This now includes `exclude`, which also carries `contact_authorized: false`.
+- **Re-approving a stale member.** This is unchanged: `approve` on an existing member converges and does not refresh its snapshot.
+  - A stale member stays blocked, and a new campaign is the way forward.
+  - Open owner question: should `approve` re-validate a stale member and refresh its snapshot?
+
 ## Consequences
 
 **No real (live) candidate can be approved anywhere until EVAL-07 passes.**

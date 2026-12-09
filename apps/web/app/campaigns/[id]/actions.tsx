@@ -1,11 +1,12 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { type FormEvent, useMemo, useState } from "react";
 
-import type { PreviewItem } from "../../../lib/campaigns";
+import { type Budgets, editFromForm, type PreviewItem, type TargetRules } from "../../../lib/campaigns";
 import { newKey } from "../../../lib/discovery";
 import { errorMessage, postJson } from "../../../lib/mutate";
+import TargetFields from "../target-fields";
 
 function useRun() {
   const router = useRouter();
@@ -86,9 +87,12 @@ export function Lifecycle({ campaignId, status, mode }: { campaignId: string; st
         </button>
       ) : null}{" "}
       {status === "draft" || status === "active" ? (
-        <button type="button" disabled={pending} onClick={() => act("pause")}>
-          Pause campaign
-        </button>
+        <>
+          <button type="button" disabled={pending} onClick={() => act("pause")}>
+            Pause campaign
+          </button>
+          {mode === "fixture" ? " (a paused fixture campaign cannot approve or draft again; only cancel remains)" : ""}
+        </>
       ) : null}{" "}
       {status !== "cancelled" ? (
         <button type="button" disabled={pending} onClick={() => act("cancel")}>
@@ -99,6 +103,38 @@ export function Lifecycle({ campaignId, status, mode }: { campaignId: string; st
         {message}
       </span>
     </p>
+  );
+}
+
+export function EditCampaign({ campaignId, revision, rules, budgets }: { campaignId: string; revision: number; rules: TargetRules; budgets: Budgets }) {
+  const { message, pending, run } = useRun();
+  const excluded = rules.exclude_account_ids?.length ?? 0;
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    // The edit applies to the revision this form was rendered from: if someone changed the campaign since, the API
+    // refuses (409) and the operator reloads instead of overwriting their change. Rules the form does not show
+    // (accounts excluded by id) are carried over unchanged.
+    await run(
+      () => postJson(`/api/v1/campaigns/${campaignId}`, editFromForm(form, { rules, revision }), "PATCH"),
+      "Campaign updated (approved members whose rules or offer changed are now stale)",
+    );
+  }
+  return (
+    <form onSubmit={submit} aria-label="Edit targeting">
+      <TargetFields prefix="edit-" rules={rules} budgets={budgets} />
+      {excluded ? <p>{excluded} school account(s) excluded by id stay excluded; saving keeps them.</p> : null}
+      <p>
+        <input id="edit-repin" name="repin_offer" type="checkbox" />{" "}
+        <label htmlFor="edit-repin">Re-pin the offer&apos;s current published revision</label>
+      </p>
+      <button type="submit" disabled={pending}>
+        Save targeting
+      </button>{" "}
+      <span role="status" aria-live="polite">
+        {message}
+      </span>
+    </form>
   );
 }
 

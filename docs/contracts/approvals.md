@@ -10,7 +10,7 @@ All commands require owner or operator, CSRF and an `idempotency_key`. Replays r
 
 | Route | Behaviour |
 |---|---|
-| `POST /api/v1/drafts/{id}/revisions` | `{edited_text, reason, expected_revision}`. 201 with a new revision (`origin: edited`). 409 if `expected_revision` is not the latest or the draft is blocked. 422 `UNGROUNDED_TEXT: <fragment>`, `DUPLICATE_SENTENCE`, `UNCHANGED` or `VALIDATION_FAILED: …` |
+| `POST /api/v1/drafts/{id}/revisions` | `{edited_text, reason, expected_revision}`. 201 with a new revision (`origin: edited`); the reason is stored with phone numbers and email addresses redacted. 409 if `expected_revision` is not the latest or the draft is blocked. 422 `UNGROUNDED_TEXT: <fragment>`, `DUPLICATE_SENTENCE`, `UNCHANGED` or `VALIDATION_FAILED: …` |
 | `POST /api/v1/drafts/{id}/approve` | `{content_digest, contact_id, template_ref, reason}`. 201 receipt. 422 `NO_CONTACT_SELECTED`, `NO_TEMPLATE_SELECTED` or `CONTACT_NOT_FOR_ACCOUNT`. 409 on a digest mismatch, `cannot approve: <reasons>`, `not simulation-eligible: <P4.3 codes>`, an already-approved or rejected revision, or a concurrent reviewer |
 | `POST /api/v1/drafts/{id}/reject` | `{content_digest, reason}`. 409 while approved (revoke first) or if already rejected |
 | `POST /api/v1/drafts/{id}/revoke-approval` | `{approval_id, reason}`. Only the current approval; otherwise 409 |
