@@ -155,7 +155,7 @@ def build(run: dict[str, Any], results: list[dict[str, Any]], egress: list[str],
         "limitations": [
             "Synthetic, agent-authored scenarios; expectations are not human-reviewed gold.",
             "Curated-suite gates, not real-world accuracy, fluency or conversion.",
-            "Fence allow paths use a simulated reply approval; P6.5 owns real approval.",
+            "Fence allow paths bypass the P6.5 reply approval with a labelled simulated adapter (ADR-034, ADR-035).",
             "Cannot unblock P3.4 real-school evidence, P5.5 Meta readiness or P6.1 held-out quality.",
         ],
         "scenarios": results,

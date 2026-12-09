@@ -68,8 +68,18 @@ export type InboundEntry = {
   reply_proposals?: ReplyProposalView[];
 };
 
+export type ReplyApprovalView = {
+  state: "approved" | "not_approved";
+  codes: string[];
+  kind: "human" | "policy" | null;
+  expires_at: string | null;
+  simulation_only: true;
+};
+
 export type ReplyProposalView = {
   id: string;
+  content_digest?: string;
+  approval?: ReplyApprovalView;
   version: number;
   stale: boolean;
   superseded: boolean;
@@ -183,10 +193,10 @@ export type Ownership = {
   owner_user_id: string | null;
   owner_generation: number;
   revision: number;
-  auto_replies: "disabled";
+  auto_replies: AutoRepliesState;
   handoff: { id: string; reason: string; urgency: string; status: string; assigned_to: string | null; created_at: string } | null;
   history: { command: string; reason: string; from: string; to: string; generation: number; actor: string | null; at: string; canceled_attempts: number }[];
-  attempts: { id: string; state: string; deny_reason: string | null; queued_generation: number; submitted_before_takeover: boolean }[];
+  attempts: { id: string; state: string; deny_reason: string | null; queued_generation: number; submitted_before_takeover: boolean; submitted_before_disable?: boolean }[];
   policy_version: string;
 };
 
@@ -202,3 +212,12 @@ export type HandoffItem = {
 };
 
 export const AUTO_REPLIES_LABEL = "AUTO REPLIES DISABLED — no automated reply exists; a person handles every conversation";
+
+/** P6.5 (ADR-035, proposed): the only other state is a simulation; nothing is ever sent to WhatsApp. */
+export type AutoRepliesState = "disabled" | "simulation_only";
+
+export const AUTO_REPLIES_SIMULATION_LABEL = "AUTO REPLIES: SIMULATION ONLY — nothing is sent to WhatsApp";
+
+export function autoRepliesLabel(state: AutoRepliesState | undefined): string {
+  return state === "simulation_only" ? AUTO_REPLIES_SIMULATION_LABEL : AUTO_REPLIES_LABEL;
+}

@@ -9,7 +9,7 @@ from sqlalchemy.engine import URL
 from app.core.settings import Settings
 from tests.integration.db import alembic, plain, scratch_database
 
-HEAD = "0033"
+HEAD = "0034"  # ADR-035: P6.5 auto-reply controls, approvals and outcomes
 
 
 @pytest.fixture

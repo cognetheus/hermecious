@@ -37,7 +37,8 @@ The authoritative record of subphase progress. Statuses: `not-started`, `in-prog
 | P6.2 | Approved-offer knowledge and grounded reply proposals | verified (synthetic; real-inbound use blocked on the P6.1 gate) |
 | P6.3 | Conversation ownership, human takeover and handoff | verified (ADR-033 Proposed) |
 | P6.4 | Multilingual conversation simulator and evaluation | blocked (BLOCKED_QUALITY, P6.1-owned: SIM-04, SIM-05, SIM-ALL) |
-| P6.5 to P12.4 | See blueprint §4 and `docs/phases/` | not-started |
+| P6.5 | Eligible auto-replies behind an approval threshold and a kill switch (simulation only) | in-progress (mechanism implemented, disabled by default; ceiling "verified on fakes"; targeted suites pass; `check.sh` and e2e not-run; stopped for owner review, ADR-035 Proposed) |
+| P6.6 to P12.4 | See blueprint §4 and `docs/phases/` | not-started |
 
 ## P0.1 — Repository foundation (2026-10-23)
 
@@ -3517,3 +3518,89 @@ Each item is also recorded as a proposed amendment in the ADR named. No ADR Stat
 - P6.4 remains stopped for human review.
 - `HERMECIOUS_LIVE_OUTBOUND_ENABLED` stays false, and no send path was added or loosened.
 - **Dev stack:** a running development database at 0029 needs `alembic upgrade head` to reach 0033.
+
+## P6.5 — Eligible auto-replies behind an approval threshold and a kill switch, simulation only (2026-12-09)
+
+### Preconditions and framing (plan §0)
+
+- P6.4 is stopped for owner review. ADR-031..ADR-034 are Proposed. P6.1 is BLOCKED_QUALITY (INTENT-07 human review pending; INTENT-08 blocked).
+- P6.5 is a **mechanism only, disabled by default** (`HERMECIOUS_AUTO_REPLIES=off`, no control row, so nothing is eligible). Its ceiling is **"verified on fakes"**: the zero-egress `SimulationTransport` plus a production-shaped `Settings` copy handed only to `fence.final_check`. No real deployment can reach `allow`: `release.live_gate` denies outside production, production refuses the flag at startup, and `HERMECIOUS_LIVE_OUTBOUND_ENABLED` stays false.
+- **Version correction:** the task text says `intent-rules-1.2`; the runtime constant is `intent-rules-1.3` (`app/intent/classifier.py`), which has **no** blind measurement. Every binding uses the runtime constant.
+- **Supersedes (append-only notes):** the P6.3 statements "The `fence.APPROVAL` seam denies until P6.5 exists" and "the fence denies everything until P6.5 supplies a reply approval" are superseded. `fence.APPROVAL` is now the real P6.5 approval (`dispatch-fence-1.3`, ADR-035). It is still disabled by default and cannot reach `allow` outside simulation.
+- The agent decided none of the owner decisions below; the most restrictive defaults ship.
+
+### Changed files
+
+- **New:** `apps/api/alembic/versions/0034_auto_reply_controls_and_approvals.py`; `apps/api/app/autoreply/` (`__init__`, `models`, `policy`, `service`, `orchestrator`, `transport`); `apps/api/tests/integration/test_auto_replies.py`; `apps/api/tests/unit/test_auto_reply_policy.py`; `apps/api/tests/unit/test_auto_reply_settings.py`; `docs/adr/ADR-035-simulated-auto-replies.md` (Proposed).
+- **Changed (API):** `app/conversations/{fence,routes,service}.py`, `app/core/settings.py`, `app/inbox/routes.py`, `app/jobs/registry.py`, `app/persistence/registry.py`, `app/replies/service.py`.
+- **Changed (config, web, docs):** `.env.example`, `compose.yaml` (`HERMECIOUS_AUTO_REPLIES` default `off`); `apps/web/lib/inbox.ts`, `apps/web/app/inbox/whatsapp/[id]/page.tsx`, `apps/web/app/inbox/whatsapp/handoffs/page.tsx` (labels and a read-only approval line; no new buttons); one amendment line each in ADR-031..ADR-034; `docs/contracts/whatsapp.md`, `docs/contracts/job-outbox.md`.
+- **Deliberate pin updates (plan §13, each commented with ADR-035):** `test_migrations.py` head 0034; `test_inbox.py` three routes and the job-name pin `{"conversation.auto_reply"}`; `test_whatsapp_transport.py` two paths; `test_conversations.py` docstrings; `conversation_sim/harness.py` comment; `conversation_sim/report.py` limitation text.
+
+### Review findings fixed before commit (each with a regression test that failed on the unfixed code)
+
+| ID | Fix | Regression evidence |
+|---|---|---|
+| P65-SS-01 | The one-attempt guard is keyed to the **inbound message**, not the draft: `service.prior_attempt` (job pre-check and approve pre-check) returns `draft_already_attempted` or `inbound_already_attempted`; `status()` adds `inbound_already_attempted`, so the fence's APPROVAL also denies a v1/v2 race | `test_auto_07_one_attempt_per_inbound_message` (v1 dispatched under `policy_low_risk`, thread cap 2; v2 regenerated after an offer revision → job `skipped [inbound_already_attempted]`, approve 409, fence `reply_not_approved`, one transport call) |
+| P65-CC-01 / P65-CONF-03 | `grant_policy` returns `already_approved` when a valid receipt committed after the unlocked read; never a false `threshold_requires_human` | `test_auto_05_a_human_approval_racing_the_policy_job_is_recorded_truthfully` |
+| P65-CC-02 | A valid approval whose job ended without any attempt (e.g. died before `fence.enqueue`) may be re-approved with a new seq; `already_approved` only while a job for the draft is pending, retry_wait or running | `test_auto_07_an_approval_whose_job_died_before_any_attempt_can_be_approved_again` |
+| P65-CONF-04 | `handle()` builds no transport while the flag is off (`DisabledTransport` placeholder, never called), so the job records `disabled` instead of dying in the constructor guard | `test_auto_01_a_worker_restarted_with_the_flag_off_records_disabled` |
+| F1 | The org-cap race now uses two drafts in **two different threads** | `test_auto_05_caps_are_linearized_under_concurrency` fails with the cap advisory lock removed |
+| F2 / F4 | AUTO-11 runs the job before any hand-enqueued attempt and asserts the exact outcome and code per change; new `offer` case (a changed published revision of the bound offer → `not_low_risk:not_current`, fence `reply_not_current`) | `test_auto_11_stale_or_expired[*]` (6 cases) |
+| F3 | AUTO-06 asserts exactly one `skipped` outcome and a succeeded job when the draft was proposed, and no job otherwise | `test_auto_06_threshold_miss[*]` |
+| F5 | AUTO-04 tries UPDATE and DELETE on all three tables and checks the error is the trigger's (`<table> is append-only`, CheckViolation, not an FK error) | `test_auto_04_human_path_simulated` |
+| P65-CONF-02 | ADR-035 "Stranded `submitting`" reworded: a failure before the claim leaves `submitting`; a transport failure after the claim leaves `indeterminate` | doc only |
+| P65-CONF-01 | This section | — |
+
+ADR-035 and plan §18.6 were corrected: a regenerated draft (changed inputs) is a new row, so "a new reply needs a new inbound" holds only because of the inbound-scoped guard.
+
+### Commands and observed outcomes (2026-12-09)
+
+| Command | Outcome |
+|---|---|
+| `cd apps/api && uv run --locked ruff check .` | All checks passed |
+| `cd apps/api && uv run --locked ruff format --check .` | 293 files already formatted |
+| `cd apps/api && uv run --locked mypy` | no issues in 292 source files |
+| `cd apps/api && uv run --locked pytest -q -p no:cacheprovider tests/unit tests/contracts` | 1001 passed (includes `tests/contracts/test_route_protection.py`, 4 passed when run alone) |
+| `pytest tests/unit/test_auto_reply_policy.py tests/unit/test_auto_reply_settings.py tests/unit/test_whatsapp_transport.py` | 113 passed |
+| `bash scripts/test-integration.sh tests/integration/test_auto_replies.py` | before the review fixes (implementer report): 38 passed, 3 failed (fixture bugs, fixed), then 41 passed; after the review fixes (observed): **46 passed** |
+| `bash scripts/test-integration.sh` with `test_auto_replies.py test_conversations.py test_replies.py test_inbox.py test_migrations.py test_conversation_simulator.py` | **106 passed**, exit 0 |
+| Review-fix mutants (code mutated, the named tests run, originals restored and compared byte-for-byte): SS-01 draft-only guard and no `status()` sibling check; CC-01 old fallback; CC-02 unconditional `already_approved`; F1 cap lock removed; CONF-04 transport built before the flag check; and SS-01 job pre-check alone | all 6 killed (5 failed together in one run, each at its own assertion; the sixth alone) |
+| `cd apps/web && npm run typecheck`, `npm run lint`, `npx vitest run` | pass; lint 0 warnings; 12 files / 50 tests passed |
+| **Not run** | `bash scripts/check.sh` (full integration suite and e2e); `bash scripts/test-e2e.sh` (the flag is off in the e2e world, so `ownership.spec.ts` "AUTO REPLIES DISABLED" should hold, but this is unverified); the full plan §14 mutation table; the Alembic round-trip beyond `test_migrations.py` |
+
+### Owner decisions (open; not self-approved; shipped default in italics) — see ADR-035
+
+1. Accept ADR-035 and build on the Proposed ADR-031..034. *Not accepted; ceiling "verified on fakes".*
+2. Which intents, if any, are low-risk. *No control row; nothing eligible.*
+3. Whether `policy_low_risk` may ever be enabled, and on what evidence (INTENT-07/08 for the exact classifier version). *`human_each`.*
+4. Four-eyes. *On (blocks single-operator orgs).*
+5. TTLs and bounds. *Human 24 h, policy 15 min, control ≤30 days (default 7), caps 1 and 1.*
+6. Machine receipts and outcomes outside `action_audits`. *As shipped.*
+7. Disable also cancels queued attempts. *Yes.*
+8. `corrected` intent review denies; whether `confirmed` should be required. *Deny only.*
+9. System-origin proposals. *Not in 1.0.*
+10. Real inbound. *Absent and forbidden.*
+11. Recovery for a stranded `submitting` attempt. *None; terminal.*
+12. Re-approval when no attempt exists (after re-release, or after the approval's job ended). *Allowed via a new seq, not while the draft's job is pending or running.*
+13. UI approve/enable/halt controls. *API-only.*
+14. Accountable human for `service_reply` eligibility (`contact.created_by`). *As-is pending the owner.*
+15. The job-name pin amendment and the three new routes in the exact allowlists.
+
+### Residual risks (plan §18)
+
+1. Fakes only: no real deployment reaches `allow`.
+2. Uncalibrated intent: `high` means one pattern family matched; 1.3 is unmeasured; 1.2 missed 7 of 14 opt-outs.
+3. Post-fence window: a disable or takeover after the `final_check` commit cannot recall the submit (`submitted_before_disable` / `_takeover`); harmless only because the transport is simulation.
+4. Non-atomic orchestration: safety rests on the fixed per-draft attempt key, the per-inbound pre-check, `max_attempts=1` and terminal `Conflict` handling. A stranded `submitting` attempt is permanent.
+5. Env stops need a restart; the DB disable is the only runtime stop.
+6. One attempt per inbound message: once any attempt exists for any draft of a message, no draft of it is dispatched again.
+7. Fence trust for other callers: the contact/connection binding is enforced only for P6.5 attempts, inside APPROVAL.
+8. Service-window provenance is per contact, not per connection (mitigated for P6.5 by `binding_mismatch`).
+9. Pin widening in the job-name ban and route allowlists needs explicit owner review.
+10. Unaccepted foundations: rejecting ADR-031, ADR-032 or ADR-033 may require a redesign. P6.5 unblocks neither P6.1 nor P6.4.
+
+### Rollback (plan §17)
+
+Disable the control (`POST /auto-replies`, immediate); or `HERMECIOUS_AUTO_REPLIES=off` and restart; or revert the P6.5 commit (queued `conversation.auto_reply` jobs become unregistered and die as `invalid_payload`), then `alembic downgrade 0033` (export the three tables first on data-bearing databases) and restore `HEAD = "0033"`.
+
+**P6.5 status:** in-progress, stopped for owner review. Not verified: `check.sh` and e2e were not run in this pass, and ADR-035 is Proposed. `HERMECIOUS_LIVE_OUTBOUND_ENABLED` stays false; no real transport, Meta call or egress was added. **Dev stack:** a development database needs `alembic upgrade head` to reach 0034. **Next:** owner review of P6.5 and ADR-035, then run `bash scripts/check.sh` (including e2e) before P6.6.

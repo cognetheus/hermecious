@@ -25,7 +25,9 @@ any network call:
 - no newer inbound message exists in the conversation (1.1, a P6.4 finding), whether already processed or still
   waiting in the P5.2 inbox (1.2), and the draft's sender key is still the current contact key (1.2: after a
   rotation the same person's later messages can no longer be matched, so the draft is refused);
-- the reply has a P4.4-style approval (none exists before P6.5, so this denies);
+- the reply has a P4.4-style approval (1.3, P6.5: `APPROVAL` receives an `ApprovalQuery`; its default is the real
+  `app.autoreply.service.approved`, which denies unless the deployment flag, an owner-enabled control, the fixed
+  low-risk predicate and a valid receipt all hold; ADR-035);
 - P4.3 eligibility for the contact and purpose (suppression, consent, service window, template, accountable human);
 - the global kill switch;
 - the P5.5 live gate;
@@ -55,8 +57,9 @@ from app.whatsapp import content
 from app.whatsapp.models import ProviderConnection, ProviderEventItem, ProviderInboundMessage
 
 # 1.1 (P6.4 finding): deny when a newer inbound exists. 1.2 (P6.4 review): one live attempt per draft, unprocessed
-# and rotated-key inbound, and submit claims the attempt before the transport call.
-FENCE_VERSION = "dispatch-fence-1.2"
+# and rotated-key inbound, and submit claims the attempt before the transport call. 1.3 (P6.5): APPROVAL receives an
+# ApprovalQuery; real default (ADR-035).
+FENCE_VERSION = "dispatch-fence-1.3"
 LIVE_STATES = ("submitting", "accepted", "indeterminate")  # a draft in any of these may be at the provider
 
 
@@ -74,13 +77,29 @@ class Transport(Protocol):
     def submit(self, attempt_id: uuid.UUID) -> str: ...
 
 
-def _no_reply_approval(_proposal: ReplyProposalRow) -> bool:
-    """P6.2 has no approval of reply drafts (only rejection); P6.5 must add one. Until then nothing passes."""
-    return False
+@dataclass(frozen=True)
+class ApprovalQuery:
+    """Everything the approval source may read. `final_check` already holds the owner `FOR SHARE` and the attempt
+    `FOR UPDATE`; the approval source takes its own locks after them, inside the same transaction."""
+
+    db: Session
+    org: uuid.UUID
+    proposal: ReplyProposalRow
+    attempt: DispatchAttempt
+    owner: ConversationOwner
+    settings: Settings
+    now: datetime
 
 
-# The approval source a future P6.5 replaces. Tests substitute a fake to exercise the rest of the fence.
-APPROVAL: Callable[[ReplyProposalRow], bool] = _no_reply_approval
+def _reply_approval(query: ApprovalQuery) -> bool:
+    from app.autoreply import service as autoreply  # noqa: PLC0415  # avoids an import cycle
+
+    return autoreply.approved(query)
+
+
+# The approval source (P6.5, ADR-035). Tests may substitute a labelled fake to exercise the rest of the fence; it is
+# called with one positional argument.
+APPROVAL: Callable[[ApprovalQuery], bool] = _reply_approval
 
 
 def enqueue(
@@ -182,7 +201,7 @@ def _reasons(
         return ["draft_already_dispatched"]
     if (later := _newer_inbound(db, org, proposal.inbound_message_id, settings)) is not None:
         return [later]  # e.g. an opt-out after the drafted question (P6.4)
-    if not APPROVAL(proposal):
+    if not APPROVAL(ApprovalQuery(db, org, proposal, attempt, owner, settings, now)):
         return ["reply_not_approved"]
     reasons: list[str] = []
     decision: dict[str, Any] = eligibility.decide(

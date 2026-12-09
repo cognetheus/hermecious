@@ -4,7 +4,7 @@ import { notFound } from "next/navigation";
 import { karachiTime } from "../../../../lib/accounts";
 import { apiGet, type CurrentUser } from "../../../../lib/api";
 import {
-  AUTO_REPLIES_LABEL,
+  autoRepliesLabel,
   CONTENT_LABEL,
   type Ownership,
   READ_ONLY_LABEL,
@@ -39,6 +39,12 @@ function ReplySuggestion({ messageId, lineage, mode }: { messageId: string; line
           ) : (
             <p>No draft: {p.abstention_codes.map(words).join(", ")}</p>
           )}
+          {latest.approval ? (
+            <p aria-label="Approval">
+              Approval: {words(latest.approval.state)}
+              {latest.approval.codes.length > 0 ? ` (${latest.approval.codes.map(words).join(", ")})` : ""} · simulation only
+            </p>
+          ) : null}
           {p.language_fallback ? <p>The message was not in English; approved wording exists only in English, so a person must adapt it.</p> : null}
           {p.missing_claims.length > 0 ? <p>No approved claim for: {p.missing_claims.map(words).join(", ")}</p> : null}
           {p.citations.length > 0 ? (
@@ -85,7 +91,7 @@ function OwnershipPanel({
   return (
     <section aria-label="Ownership" style={{ border: "1px solid currentColor", padding: "0.5rem" }}>
       <p role="note" style={{ fontWeight: 700 }}>
-        {AUTO_REPLIES_LABEL}
+        {autoRepliesLabel(o.auto_replies)}
       </p>
       <p>
         Owner: <strong>{owner}</strong> · state <strong>{words(o.state)}</strong> · generation {o.owner_generation} · revision{" "}

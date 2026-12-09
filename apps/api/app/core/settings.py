@@ -109,6 +109,9 @@ class Settings(BaseSettings):
         default=None, max_length=120, validation_alias="HERMECIOUS_INTENT_GATE_SIGNED_BY"
     )
     intent_gate_signed_at: datetime | None = Field(default=None, validation_alias="HERMECIOUS_INTENT_GATE_SIGNED_AT")
+    # P6.5 (ADR-035): simulated auto-replies. `off` (default). `simulation` only outside production, never in
+    # provider_test/production WhatsApp mode, and only with synthetic reply proposals. There is no real-inbound mode.
+    auto_replies: Literal["off", "simulation"] = Field(default="off", validation_alias="HERMECIOUS_AUTO_REPLIES")
     # P5.2 reversible processing stop (runbook §1): signed items keep being stored; processing waits until false.
     whatsapp_inbox_paused: bool = Field(default=False, validation_alias="HERMECIOUS_WHATSAPP_INBOX_PAUSED")
     # P5.3 separate test-outbound kill switch; off by default and never a production override.
@@ -204,6 +207,12 @@ class Settings(BaseSettings):
             or self.intent_gate_signed_at > datetime.now(UTC)
         ):
             raise ValueError("HERMECIOUS_INTENT_GATE_SIGNED_BY")
+        if self.auto_replies == "simulation" and (
+            self.environment == "production"
+            or self.whatsapp_mode in ("provider_test", "production")  # real Meta test inbound is still real inbound
+            or self.reply_proposals != "fixtures"
+        ):
+            raise ValueError("HERMECIOUS_AUTO_REPLIES")
         from app.whatsapp.config import whatsapp_setting_error  # noqa: PLC0415
 
         if (offending := whatsapp_setting_error(self)) is not None:

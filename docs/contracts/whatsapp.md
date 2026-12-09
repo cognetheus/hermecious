@@ -185,7 +185,7 @@ Routes are under `/api/v1/inbox/whatsapp`. Every response carries `private, no-s
 
 | Route | Who | Result |
 |---|---|---|
-| `GET /threads/{thread_id}/ownership` | all roles | `{state, owner_type, owner, owner_user_id, owner_generation, revision, auto_replies: "disabled", handoff, history[], attempts[{state, deny_reason, queued_generation, submitted_before_takeover}], policy_version}` |
+| `GET /threads/{thread_id}/ownership` | all roles | `{state, owner_type, owner, owner_user_id, owner_generation, revision, auto_replies: "disabled" | "simulation_only", handoff, history[], attempts[{state, deny_reason, queued_generation, submitted_before_takeover, submitted_before_disable}], policy_version}`. `auto_replies` is `"disabled"` unless P6.5 is in simulation with a usable control (ADR-035) |
 | `POST /threads/{thread_id}/ownership` `{command, expected_revision, reason, idempotency_key, note?, assignee_id?, urgency?}` | owner and operator (block and reopen: owner only) | 200 `view + {applied}`. 409 for a stale revision, a reused key with a changed request, an invalid transition, or a second active handoff. 422 for an invalid assignee or any extra field. 403 for observers, missing CSRF, or non-interactive actors |
 | `GET /handoffs` | all roles | the active tasks, urgent first, then oldest. Masked: no message text |
 | `GET /assignees` | owner and operator | the active owners and operators |
@@ -196,3 +196,18 @@ Routes are under `/api/v1/inbox/whatsapp`. Every response carries `private, no-s
 - submitting, then accepted, rejected or indeterminate.
 
 An indeterminate attempt is never retried. `transport` is always `simulation`.
+
+## P6.5 simulated auto-replies ([ADR-035](../adr/ADR-035-simulated-auto-replies.md), proposed)
+
+Simulation only: nothing is sent to WhatsApp. `HERMECIOUS_AUTO_REPLIES` is `off` by default; `simulation` is refused at startup in production, with a provider WhatsApp mode, or unless `HERMECIOUS_REPLY_PROPOSALS=fixtures`. There is no control row by default, so nothing is eligible. Routes are under `/api/v1/inbox/whatsapp`, `private, no-store`.
+
+| Route | Who | Result |
+|---|---|---|
+| `POST /messages/{message_id}/reply-proposals/{proposal_id}/approve` `{content_digest, expected_owner_generation, reason, idempotency_key}` | owner and operator (interactive; four-eyes: not the draft's requester) | 201 new or 200 replay: `{approval_id, kind, seq, expires_at, status: {state, codes}, simulation_only: true}`. 409 with a code (`auto_replies_off`, `conversation_not_agent_owned`, `owner_generation_changed`, `content_changed`, `draft_already_attempted`, `inbound_already_attempted` (another draft of the same message was already attempted: one attempt per inbound message), `already_approved` (a valid approval whose job is still pending or running; once that job has ended without an attempt, a new approval is accepted), `reply_not_current`, `not_low_risk:<code>`, `control_disabled`, …). 403 for observers, missing CSRF, non-interactive actors or `four_eyes_required`. 404 for another organization or a message/proposal mismatch. 422 for any extra field |
+| `GET /auto-replies` | all roles | `{flag: "off" \| "simulation", state: "disabled" \| "simulation_only", codes[], control \| null, history[], current_versions: {classifier, composer, policy}, notice, simulation_only: true}` |
+| `POST /auto-replies` `{command: "enable" \| "disable", threshold?, intents?, max_auto_per_thread_24h?, max_auto_per_org_24h?, expires_in_days?, expected_seq, reason, idempotency_key}` | enable: owner only; disable: owner and operator | 200 `view + {applied, canceled_attempts}` (`applied: false` for a replay). Defaults: `threshold: "human_each"`, caps 1 and 1, 7 days (at most 30). Enable is 409 `auto_replies_off` while the flag is off; 409 `control_changed` for a stale `expected_seq`; 422 for an intent outside the six draftable ones |
+
+- **Reply-proposal views** (thread view and `GET /messages/{id}/reply-proposals`) gain `content_digest` and `approval: {state: "approved" | "not_approved", codes[], kind: "human" | "policy" | null, expires_at, simulation_only: true}`. `sent: false` and `DRAFT — NOT SENT` are unchanged.
+- **Fence:** `dispatch-fence-1.3`. `APPROVAL` is the real approval; every failure is still `reply_not_approved`, and approval never replaces eligibility, the kill switch, the live gate or the connection check.
+- **Disable:** takes effect without a restart, is linearized against `final_check` by an advisory lock, and cancels queued P6.5 attempts with `auto_reply_disabled`. An attempt that passed the fence before the disable is not recalled; the ownership view marks it `submitted_before_disable`.
+- **Job:** `conversation.auto_reply` v1 (see [job-outbox.md](job-outbox.md)). Its outcomes are kept text-free in `auto_reply_outcomes`; machine steps write no `action_audits` rows.

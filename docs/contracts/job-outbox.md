@@ -39,6 +39,7 @@ record_outbox_event(db, *, organization_id, aggregate_type, aggregate_id, event_
 | `inbox.rebuild` | 1 | `{connection_id: uuid}` | all | recomputes inbox threads from the immutable source tables (reads only, never sends); max 3 attempts. See [whatsapp.md](whatsapp.md) and [ADR-029](../adr/ADR-029-read-only-inbox-and-sealed-inbound-text.md) |
 | `intent.classify` | 1 | `{connection_id: uuid}` | all | classifies signed inbound messages lacking an observation for the current classifier version (labels for human review only); max 3 attempts. See [whatsapp.md](whatsapp.md) and [ADR-031](../adr/ADR-031-intent-observations-for-human-review.md) |
 | `simulation.run` | 1 | `{run_id: uuid}` | all | one zero-egress simulator dry run (can never send); max 3 attempts. See [simulations.md](simulations.md) and [ADR-024](../adr/ADR-024-zero-egress-simulator.md) |
+| `conversation.auto_reply` | 1 | `{proposal_id: uuid}` | development, test | approve-or-skip one draft and pass it through the dispatch fence with the simulation transport; max 1 attempt; never retried. Enqueued only while `HERMECIOUS_AUTO_REPLIES=simulation` and an owner-enabled control exists. See [whatsapp.md](whatsapp.md) (P6.5) and [ADR-035](../adr/ADR-035-simulated-auto-replies.md) (proposed) |
 
 `diagnostic.noop` and `account.audit_snapshot` allow 3 and 5 attempts respectively. "All" means development, test and production. The code (`apps/api/app/jobs/registry.py`, `REGISTRY`) is the authority; this table must change with it.
 

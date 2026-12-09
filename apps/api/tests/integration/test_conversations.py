@@ -1,7 +1,7 @@
 # ruff: noqa: F401, F811  # the P5.4 inbox fixtures are imported and requested by name
 """P6.3 acceptance OWNER-01..08/10 (API + real Postgres + a fake transport). Nothing here can send.
 
-The dispatch fence's "allow" path needs a reply approval that does not exist before P6.5, so tests substitute
+P6.5 owns real approval; this seam bypasses it (ADR-035). To exercise the fence's "allow" path, tests substitute
 `fence.APPROVAL` (a documented seam); `test_owner_06_…` proves the real default denies.
 """
 
@@ -143,7 +143,7 @@ def conv(app: FastAPI, client: TestClient, org: Org, operator: str) -> Conversat
 
 @pytest.fixture
 def approved(monkeypatch: pytest.MonkeyPatch) -> None:
-    """TEST SEAM: P6.5 will own reply approval; here every current draft counts as approved."""
+    """TEST SEAM: P6.5 owns real approval; this seam bypasses it (ADR-035). Every current draft counts as approved."""
     monkeypatch.setattr(fence, "APPROVAL", lambda _proposal: True)
 
 

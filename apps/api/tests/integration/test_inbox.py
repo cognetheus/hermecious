@@ -500,8 +500,14 @@ def test_inbox_10_no_reply_send_or_enrollment_surface_exists(app: FastAPI, clien
         ("POST", f"{API}/messages/{{message_id}}/reply-proposals/{{proposal_id}}/reject"),
         ("GET", f"{API}/threads/{{thread_id}}/ownership"),  # P6.3: human ownership and handoff; nothing sends
         ("POST", f"{API}/threads/{{thread_id}}/ownership"), ("GET", f"{API}/handoffs"), ("GET", f"{API}/assignees"),
+        # ADR-035 (P6.5): a simulated reply approval and the auto-reply control; simulation only, cannot reach Meta
+        ("POST", f"{API}/messages/{{message_id}}/reply-proposals/{{proposal_id}}/approve"),
+        ("GET", f"{API}/auto-replies"), ("POST", f"{API}/auto-replies"),
     ])  # fmt: skip
-    assert not [t for t, _v in registry.REGISTRY if any(w in t for w in ("send", "reply", "dispatch"))]
+    # ADR-035: simulation-only, max_attempts=1, dev/test only; see test_auto_reply_policy
+    assert {t for t, _v in registry.REGISTRY if any(w in t for w in ("send", "reply", "dispatch"))} == {
+        "conversation.auto_reply"
+    }
     assert PHONE  # the bound test phone; the inbox has no route that takes a number
 
 

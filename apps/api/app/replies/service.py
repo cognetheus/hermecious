@@ -7,7 +7,9 @@
 - **Idempotent and append-only:** the same inputs return the same proposal; changed inputs append the next version.
   Staleness is computed on read from the input digest, so history is never rewritten.
 - **No side effects:** no outbound record, job, send intent, consent, suppression, account fact, owner or
-  opportunity is written. Only the proposal, its audit and (on reject) a review row.
+  opportunity is written. Only the proposal, its audit and (on reject) a review row. The one exception is P6.5
+  (ADR-035): with `HERMECIOUS_AUTO_REPLIES=simulation` and an owner-enabled `policy_low_risk` control, a new draft
+  also enqueues the simulation-only `conversation.auto_reply` job in the same transaction; by default nothing.
 """
 
 import hashlib
@@ -138,6 +140,11 @@ def generate(
                       {"status": proposal.status, "action": proposal.recommended_action, "version": seq,
                        "codes": list(proposal.abstention_codes), "citations": len(proposal.citations)},
                       target_type="reply_proposal")  # fmt: skip
+    from app.autoreply import service as autoreply  # noqa: PLC0415  # autoreply depends on this module
+
+    created = db.get(ReplyProposalRow, row_id)
+    assert created is not None  # noqa: S101
+    autoreply.on_proposed(db, created, settings, clock)  # P6.5: a no-op unless enabled (same transaction)
     db.commit()
     row = db.get(ReplyProposalRow, row_id)
     assert row is not None  # noqa: S101

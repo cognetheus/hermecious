@@ -221,6 +221,19 @@ def _intent_classify(db: Session, ctx: JobContext, payload: Any) -> dict[str, An
     return backfill(db, ctx.organization_id, payload.connection_id, keyring(load_settings()), ctx.now, ctx)
 
 
+def _auto_reply(db: Session, ctx: JobContext, payload: Any) -> dict[str, Any]:
+    from app.autoreply.orchestrator import handle  # noqa: PLC0415  # avoids an import cycle
+
+    return handle(db, ctx, payload)
+
+
+class AutoReplyPayload(_Payload):
+    """`conversation.auto_reply` v1 (P6.5, ADR-035): approve-or-skip one draft and pass it through the dispatch fence
+    with the zero-egress simulation transport. Never retried; never in production."""
+
+    proposal_id: uuid.UUID
+
+
 class IntentClassifyPayload(_Payload):
     """`intent.classify` v1 (P6.1): classify signed inbound messages lacking an observation for the current
     classifier version. Labels for human review only; never sends, suppresses or grants."""
@@ -287,6 +300,14 @@ REGISTRY: dict[tuple[str, int], JobSpec] = {
         _simulation_run,
         max_attempts=3,
         environments=frozenset({"development", "test", "production"}),
+    ),
+    ("conversation.auto_reply", 1): JobSpec(
+        "conversation.auto_reply",
+        1,
+        AutoReplyPayload,
+        _auto_reply,
+        max_attempts=1,
+        environments=frozenset({"development", "test"}),
     ),
 }
 

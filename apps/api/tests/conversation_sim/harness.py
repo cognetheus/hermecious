@@ -10,7 +10,8 @@ What is real:
 What is controlled:
 - the clock (fixed);
 - the transport (`FakeTransport`; nothing else can send);
-- for fence scenarios only, the reply-approval seam `fence.APPROVAL` (P6.5 does not exist; labelled in the report);
+- for fence scenarios only, the reply-approval seam `fence.APPROVAL` (labelled in the report; it bypasses the real P6.5
+  approval, ADR-034/ADR-035);
 - a production-shaped `Settings` copy handed only to `fence.final_check`.
 
 The harness checks results **independently** of the code under test:
@@ -192,7 +193,7 @@ class Simulator:
             ctx.contact = made.json()["id"]
         real_approval = fence.APPROVAL
         if scenario.approval_adapter == "simulated":
-            fence.APPROVAL = lambda _proposal: True  # labelled: P6.5 owns real reply approval
+            fence.APPROVAL = lambda _proposal: True  # labelled: bypasses the real P6.5 reply approval (ADR-035)
         turns: list[dict[str, Any]] = []
         try:
             for turn in scenario.turns:

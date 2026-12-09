@@ -11,9 +11,10 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.api.dependencies import AppClock
+from app.api.dependencies import AppClock, AppSettings
 from app.auth.dependencies import CurrentActor, allow_roles, authorize_request
 from app.auth.models import Role
+from app.autoreply import service as autoreply
 from app.conversations import service
 from app.core.request_context import current_request_id
 from app.persistence.db import DbSession
@@ -37,23 +38,28 @@ class CommandBody(BaseModel):
 
 
 @router.get("/threads/{thread_id}/ownership")
-def ownership(thread_id: uuid.UUID, actor: CurrentActor, db: DbSession, clock: AppClock) -> JSONResponse:
+def ownership(
+    thread_id: uuid.UUID, actor: CurrentActor, db: DbSession, clock: AppClock, settings: AppSettings
+) -> JSONResponse:
     service._thread(db, actor.organization_id, thread_id)
     service.ensure(db, actor.organization_id, thread_id, clock.now())
     db.commit()
-    return JSONResponse(service.view(db, actor.organization_id, thread_id), headers=PRIVATE)
+    state = service.view(db, actor.organization_id, thread_id)
+    state["auto_replies"] = autoreply.mode(db, actor.organization_id, settings, clock.now())  # P6.5 (ADR-035)
+    return JSONResponse(state, headers=PRIVATE)
 
 
 @router.post("/threads/{thread_id}/ownership")
 @allow_roles(Role.OWNER, Role.OPERATOR)
 def command(
-    thread_id: uuid.UUID, body: CommandBody, actor: CurrentActor, db: DbSession, clock: AppClock
+    thread_id: uuid.UUID, body: CommandBody, actor: CurrentActor, db: DbSession, clock: AppClock, settings: AppSettings
 ) -> JSONResponse:
     state, applied = service.command(
         db, actor=actor, clock=clock, thread_id=thread_id, name=body.command,
         expected_revision=body.expected_revision, reason=body.reason, idempotency_key=body.idempotency_key,
         note=body.note, assignee_id=body.assignee_id, urgency=body.urgency, correlation_id=current_request_id(),
     )  # fmt: skip
+    state["auto_replies"] = autoreply.mode(db, actor.organization_id, settings, clock.now())  # P6.5 (ADR-035)
     return JSONResponse(state | {"applied": applied}, headers=PRIVATE)
 
 

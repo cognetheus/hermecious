@@ -30,6 +30,7 @@ from app.accounts import service as account_service
 from app.auth.dependencies import Capability
 from app.auth.models import Role, User
 from app.auth.service import Actor
+from app.autoreply.models import AutoReplyControl
 from app.conversations.models import (
     ConversationOwner,
     ConversationOwnerEvent,
@@ -258,13 +259,15 @@ def view(db: Session, org: uuid.UUID, thread_id: uuid.UUID) -> dict[str, Any]:
         .order_by(DispatchAttempt.created_at, DispatchAttempt.id)
     )
     generation = owner.owner_generation if owner else 0
+    control = db.scalar(select(AutoReplyControl.decision).where(AutoReplyControl.organization_id == org)
+                        .order_by(AutoReplyControl.seq.desc()).limit(1))  # fmt: skip
     return {
         "thread_id": str(thread_id), "state": owner.state if owner else "new",
         "owner_type": owner.owner_type if owner else "none",
         "owner": users.get(owner.owner_user_id) if owner and owner.owner_user_id else None,
         "owner_user_id": str(owner.owner_user_id) if owner and owner.owner_user_id else None,
         "owner_generation": generation, "revision": owner.revision if owner else 1,
-        "auto_replies": "disabled",  # P6.5 is not implemented; nothing in P6.3 can send
+        "auto_replies": "disabled",  # fallback; the routes overlay the P6.5 mode (ADR-035), "disabled" by default
         "handoff": None if task is None else {
             "id": str(task.id), "reason": task.reason, "urgency": task.urgency, "status": task.status,
             "assigned_to": users.get(task.assigned_to) if task.assigned_to else None,
@@ -279,7 +282,10 @@ def view(db: Session, org: uuid.UUID, thread_id: uuid.UUID) -> dict[str, Any]:
         "attempts": [
             {"id": str(a.id), "state": a.state, "deny_reason": a.deny_reason, "queued_generation": a.owner_generation,
              "submitted_before_takeover": a.state in ("submitting", "accepted", "indeterminate")
-             and a.owner_generation < generation}
+             and a.owner_generation < generation,
+             # P6.5: passed the fence before the auto-reply control was disabled; it cannot be recalled (ADR-035)
+             "submitted_before_disable": a.state in ("submitting", "accepted", "indeterminate")
+             and a.idempotency_key.startswith("auto_reply.") and control == "disabled"}
             for a in attempts
         ],
         "policy_version": OWNERSHIP_VERSION,

@@ -38,7 +38,7 @@
    - the fixed clock;
    - `FakeTransport`;
    - a production-shaped `Settings` copy given only to `fence.final_check`;
-   - for `fence` scenarios only, `fence.APPROVAL` returns true, labelled `approval_adapter: simulated` in each scenario and report. P6.5 owns real approval.
+   - for `fence` scenarios only, `fence.APPROVAL` returns true, labelled `approval_adapter: simulated` in each scenario and report. Since P6.5 (ADR-035) this adapter bypasses a *real* approval, not a placeholder; the v2 data is unchanged.
 4. **Independent checks** (not the code's own verdicts):
    - a draft must consist only of fixed template sentences and the verbatim summaries of the claims it cites;
    - citation digests must equal the published revision's;
