@@ -1,19 +1,28 @@
 """Postgres-authoritative job runner and outbox publisher (P1.5, ADR-011).
 
 Guarantees (and their limits):
-- At-least-once execution. A job's DB effect and its completion commit in one
-  transaction guarded by the lease's fencing token, so a crash before
-  acknowledgement rolls the effect back and a stale lease owner cannot complete.
-  Logical exactly-once therefore holds only for *local DB effects*; it says
-  nothing about future external providers (WhatsApp, email, HTTP).
+- At-least-once execution. The fenced completion commits in the handler's
+  transaction, guarded by the lease's fencing token, so a crash before
+  acknowledgement rolls back whatever the handler had not yet committed and a
+  stale lease owner cannot complete. Handlers that commit progress mid-run
+  (discovery, research, simulations, inbox, intent) rely on their own
+  idempotency keys for those rows, not on this single transaction. Nothing here
+  covers external providers (WhatsApp, email, HTTP).
 - Time for leases/backoff is the database clock (`clock_timestamp()`), passed in
   explicitly so tests can control it; worker wall clocks are never trusted.
-- Redis is optional: notifications only shorten the wait; DB polling always runs.
+- Jobs are claimed one at a time, right before they run, so a claimed job's
+  60 s lease never ticks down while an earlier job in the same loop runs.
+- Redis is optional and best-effort: the publisher runs after the jobs, and one
+  failed (or timed-out) delivery ends that loop's publishing, so a hanging Redis
+  costs at most one socket timeout per loop. Only the worker loop publishes, so
+  wake-ups do not shorten pickup latency below the poll interval; DB polling
+  always runs.
 """
 
 import functools
 import logging
 import random
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -181,8 +190,13 @@ def execute(
 ) -> Outcome:
     """Run one claimed job: effect + fenced completion in a single transaction."""
     trace = accept_request_id(job.correlation_id, prefix="job")
+    started = time.perf_counter()
+
+    def elapsed_ms() -> float:
+        return round((time.perf_counter() - started) * 1000, 1)
+
     with bound_request_id(trace), factory() as db:
-        context = {"job_id": str(job.id), "job_type": job.job_type, "attempt": job.attempts}
+        context: dict[str, Any] = {"job_id": str(job.id), "job_type": job.job_type, "attempt": job.attempts}
         error_class, retryable = "unexpected_error", True
         try:
             spec = registry.resolve(job.job_type, job.schema_version, environment)
@@ -200,11 +214,11 @@ def execute(
             result = spec.handler(db, ctx, payload)
             complete_job(db, job_id=job.id, lease_token=job.lease_token, result_digest=registry.digest(result), now=now)
             db.commit()
-            logger.info("job.succeeded", extra={"context": context})
+            logger.info("job.succeeded", extra={"context": {**context, "duration_ms": elapsed_ms()}})
             return Outcome(job.id, JobStatus.SUCCEEDED)
         except LeaseLost:
             db.rollback()  # our effect is undone; the current lease owner's result stands
-            logger.warning("job.lease_lost", extra={"context": context})
+            logger.warning("job.lease_lost", extra={"context": {**context, "duration_ms": elapsed_ms()}})
             return Outcome(job.id, "lease_lost")
         except registry.PermanentJobError as exc:
             error_class, retryable = exc.error_class, False
@@ -226,7 +240,8 @@ def execute(
             now=now_fn(db),
             rng=rng,
         )
-        logger.warning("job.failed", extra={"context": {**context, "error_class": error_class, "status": status}})
+        failed = {**context, "error_class": error_class, "status": status, "duration_ms": elapsed_ms()}
+        logger.warning("job.failed", extra={"context": failed})
         return Outcome(job.id, status or "lease_lost")
 
 
@@ -267,7 +282,12 @@ def publish_outbox(
     now_fn: Callable[[Session], datetime],
     rng: random.Random,
 ) -> dict[str, int]:
-    """Deliver undispatched events to the sink. `dispatched_at` = notification delivered, not job done."""
+    """Deliver undispatched events to the sink. `dispatched_at` = notification delivered, not job done.
+
+    The first failed delivery ends the batch: that event backs off and the rest of the batch is released untouched
+    (no attempt counted) for a later loop, so a sink that hangs until its socket timeout costs one timeout, not one
+    per event, and never holds up job claims or the worker heartbeat for long.
+    """
     with factory() as db:
         now = now_fn(db)
         rows = db.execute(
@@ -284,10 +304,11 @@ def publish_outbox(
         ).all()
         db.commit()
         counts = {"dispatched": 0, "failed": 0}
-        for event_id, event_type, attempts in rows:
+        for index, (event_id, event_type, attempts) in enumerate(rows):
             try:
                 sink.notify(event_id, event_type)
             except (redis.exceptions.RedisError, OSError) as exc:
+                unattempted = [row[0] for row in rows[index + 1 :]]
                 db.execute(
                     text(
                         "UPDATE outbox_events SET attempts = attempts + 1, next_attempt_at = :next,"
@@ -301,10 +322,21 @@ def publish_outbox(
                         "worker": worker_id,
                     },
                 )
+                if unattempted:
+                    db.execute(
+                        text(
+                            "UPDATE outbox_events SET lease_owner = NULL, lease_expires_at = NULL"
+                            " WHERE id = ANY(:ids) AND lease_owner = :worker AND dispatched_at IS NULL"
+                        ),
+                        {"ids": unattempted, "worker": worker_id},
+                    )
                 db.commit()
                 counts["failed"] += 1
-                logger.warning("outbox.notify_failed", extra={"context": {"error_class": type(exc).__name__}})
-                continue
+                logger.warning(
+                    "outbox.notify_failed",
+                    extra={"context": {"error_class": type(exc).__name__, "released": len(unattempted)}},
+                )
+                break
             db.execute(
                 text(
                     "UPDATE outbox_events SET dispatched_at = :now, dispatch_sink = :sink, attempts = attempts + 1,"
@@ -343,7 +375,7 @@ def queue_metrics(db: Session, now: datetime, organization_id: uuid.UUID | None 
 
 
 class JobRunner:
-    """One bounded worker loop: publish outbox -> claim due jobs -> execute -> wait (Redis wake or poll)."""
+    """One bounded worker loop: claim one due job and run it (up to `batch` times) -> publish outbox -> wait."""
 
     def __init__(
         self,
@@ -374,6 +406,20 @@ class JobRunner:
         self._last_metrics: datetime | None = None
 
     def run_once(self) -> list[Outcome]:
+        # Claim one job at a time, immediately before running it: a job claimed in a batch but queued behind a long
+        # one would lose its lease, be reclaimed by another worker and then still run here with a stale token.
+        outcomes: list[Outcome] = []
+        for index in range(self.batch):
+            with self.factory() as db:
+                claimed = claim_due_jobs(db, worker_id=self.worker_id, max_items=1, now=self.now_fn(db))
+                if index == 0:
+                    self._metrics(db)
+            if not claimed:
+                break
+            outcomes.append(
+                execute(self.factory, claimed[0], environment=self.environment, now_fn=self.now_fn, rng=self.rng)
+            )
+        # Notifications are best-effort and published after the jobs, so a slow or hanging sink never delays claims.
         publish_outbox(
             self.factory,
             worker_id=self.worker_id,
@@ -382,13 +428,7 @@ class JobRunner:
             now_fn=self.now_fn,
             rng=self.rng,
         )
-        with self.factory() as db:
-            claimed = claim_due_jobs(db, worker_id=self.worker_id, max_items=self.batch, now=self.now_fn(db))
-            self._metrics(db)
-        return [
-            execute(self.factory, job, environment=self.environment, now_fn=self.now_fn, rng=self.rng)
-            for job in claimed
-        ]
+        return outcomes
 
     def _metrics(self, db: Session) -> None:
         now = self.now_fn(db)

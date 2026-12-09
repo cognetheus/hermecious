@@ -3,6 +3,7 @@
 import json
 import random
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ import redis.exceptions
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from redis import Redis
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.accounts.models import AccountAuditSnapshot, ActionAudit
@@ -23,7 +24,7 @@ from app.auth.models import Role
 from app.auth.service import Actor
 from app.core.clock import FixedClock
 from app.core.errors import Conflict, InvalidRequest, NotFound
-from app.core.request_context import bound_request_id
+from app.core.request_context import bound_request_id, current_request_id
 from app.core.settings import Settings
 from app.jobs import registry, runner
 from app.jobs import service as jobs
@@ -368,10 +369,11 @@ def test_expired_lease_on_last_attempt_goes_dead_not_silently_lost(
 @pytest.fixture
 def flaky(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
     """Registers a test-only job type whose failures are scripted per call."""
-    script: dict[str, Any] = {"failures": [], "calls": 0}
+    script: dict[str, Any] = {"failures": [], "calls": 0, "traces": {}}
 
     def handler(db: Session, ctx: registry.JobContext, payload: registry.NoopPayload) -> dict[str, Any]:
         script["calls"] += 1
+        script["traces"][ctx.job_id] = current_request_id()
         if script["failures"]:
             raise script["failures"].pop(0)
         return {"ok": True}
@@ -668,3 +670,208 @@ def test_lease_heartbeat_extends_only_our_lease_and_stops_a_superseded_worker(
     with pytest.raises(registry.LeaseLostError):
         registry.keep_alive(ctx)
     registry.keep_alive(registry.JobContext(claimed.id, org.actor.organization_id, 1, clock.now()))  # no-op
+
+
+# --- JOB-06: schema-version mismatch (2026-12 audit, F044) -------------------------------------------------------
+
+
+def test_same_key_and_payload_with_another_schema_version_is_a_conflict(
+    app: FastAPI, org: Org, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v2 = registry.JobSpec(
+        "diagnostic.noop", 2, registry.NoopPayload, lambda *_: {}, max_attempts=3, environments=frozenset({"test"})
+    )
+    monkeypatch.setitem(registry.REGISTRY, ("diagnostic.noop", 2), v2)
+
+    def enqueue(version: int) -> jobs.JobReceipt:
+        with db(app) as session:
+            receipt = jobs.enqueue_job(
+                session, organization_id=org.actor.organization_id, environment="test", job_type="diagnostic.noop",
+                schema_version=version, payload={"note": "same"}, idempotency_key="version-key", clock=app.state.clock,
+            )  # fmt: skip
+            session.commit()
+            return receipt
+
+    first = enqueue(1)
+    with pytest.raises(Conflict, match="schema version"):
+        enqueue(2)  # identical payload digest: only the version differs
+    assert enqueue(1) == jobs.JobReceipt(first.job_id, "pending", False)
+    assert count(app, Job) == count(app, OutboxEvent) == 1
+    assert job_row(app, first.job_id).job_schema_version == 1
+
+
+# --- Rollback promise: unknown work is refused at EXECUTION (2026-12 audit, F045) ---------------------------------
+
+
+def test_worker_refuses_unregistered_type_version_or_environment_at_execution(
+    app: FastAPI,
+    org: Org,
+    factory: sessionmaker[Session],
+    clock: FixedClock,
+    flaky: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    newer_version = request(app, org, key="from-a-newer-release").job_id
+    unknown_type = enqueue_flaky(app, org, key="type-removed-on-rollback")
+    with factory() as session:  # a row written by a newer release that this worker does not know
+        session.execute(update(Job).where(Job.id == newer_version).values(job_schema_version=99))
+        session.commit()
+    monkeypatch.delitem(registry.REGISTRY, ("diagnostic.flaky", 1))  # an older worker without this type
+    outcomes = make_runner(factory, clock).run_once()
+    assert sorted(o.status for o in outcomes) == ["dead", "dead"]
+    for job_id in (newer_version, unknown_type):
+        job = job_row(app, job_id)
+        assert (job.status, job.last_error_class, job.attempts) == ("dead", "invalid_payload", 1)
+    assert flaky["calls"] == 0 and count(app, AccountAuditSnapshot) == 0
+
+    with factory() as session:  # diagnostic.noop is not enabled in production: a production worker refuses it
+        noop = jobs.enqueue_job(
+            session, organization_id=org.actor.organization_id, environment="test", job_type="diagnostic.noop",
+            schema_version=1, payload={}, idempotency_key="noop-for-prod", clock=clock,
+        )  # fmt: skip
+        session.commit()
+    production = runner.JobRunner(
+        factory, worker_id="prod", environment="production", sink=runner.NoSink(), wake_client=None,
+        heartbeat=lambda: None, now_fn=clock_now(clock), rng=random.Random(1),
+    )  # fmt: skip
+    assert [o.status for o in production.run_once()] == ["dead"]
+    assert job_row(app, noop.job_id).last_error_class == "invalid_payload"
+
+
+# --- A7: correlation through the production JobRunner (2026-12 audit, F011) -------------------------------------
+
+
+def job_lines(logs: list[dict[str, Any]], job_id: uuid.UUID) -> list[dict[str, Any]]:
+    return [e for e in logs if e["event"].startswith("job.") and e.get("context", {}).get("job_id") == str(job_id)]
+
+
+def test_runner_binds_the_enqueuing_request_id_for_exactly_one_job(
+    app: FastAPI, org: Org, factory: sessionmaker[Session], clock: FixedClock, flaky: dict[str, Any], json_logs: Logs
+) -> None:
+    with bound_request_id("req_origin_0000000000000001"):
+        traced = enqueue_flaky(app, org, key="traced")
+    standalone = enqueue_flaky(app, org, key="standalone")  # no request bound: correlation_id NULL
+    tampered = enqueue_flaky(app, org, key="tampered")
+    with factory() as session:  # a row edited to carry a log-forging value
+        session.execute(update(Job).where(Job.id == tampered).values(correlation_id='forged"\nid'))
+        session.commit()
+    assert job_row(app, standalone).correlation_id is None
+
+    outcomes = make_runner(factory, clock).run_once()
+    assert sorted(o.status for o in outcomes) == ["succeeded"] * 3
+    assert current_request_id() is None  # nothing leaks out of the runner
+
+    traces = flaky["traces"]
+    assert traces[traced] == "req_origin_0000000000000001"
+    assert traces[standalone].startswith("job_") and traces[tampered].startswith("job_")
+    assert len({traces[traced], traces[standalone], traces[tampered]}) == 3
+    logs = json_logs()
+    for job_id in (traced, standalone, tampered):
+        [line] = job_lines(logs, job_id)
+        assert (line["event"], line["request_id"]) == ("job.succeeded", traces[job_id])
+        assert isinstance(line["context"]["duration_ms"], int | float) and line["context"]["duration_ms"] >= 0
+    assert "forged" not in json.dumps(logs)  # the tampered value never reaches a log line
+
+
+def test_a_failing_job_does_not_leak_its_request_id_into_the_next_job(
+    app: FastAPI, org: Org, factory: sessionmaker[Session], clock: FixedClock, flaky: dict[str, Any], json_logs: Logs
+) -> None:
+    flaky["failures"] = [RuntimeError("boom")]
+    with bound_request_id("req_failing_000000000000001"):
+        failing = enqueue_flaky(app, org, key="fails")
+    worker = make_runner(factory, clock)
+    assert [o.status for o in worker.run_once()] == ["retry_wait"]
+    assert current_request_id() is None
+    following = enqueue_flaky(app, org, key="follows")
+    assert [o.status for o in worker.run_once()] == ["succeeded"]
+    assert current_request_id() is None
+
+    logs = json_logs()
+    failed_lines = job_lines(logs, failing)
+    assert [e["event"] for e in failed_lines] == ["job.unexpected_error", "job.failed"]
+    assert {e["request_id"] for e in failed_lines} == {"req_failing_000000000000001"}
+    assert isinstance(failed_lines[-1]["context"]["duration_ms"], int | float)
+    [after] = job_lines(logs, following)
+    assert after["request_id"] == flaky["traces"][following] != "req_failing_000000000000001"
+    assert after["request_id"].startswith("job_")
+
+
+# --- A hanging notification sink never delays claims (2026-12 audit, F041) ---------------------------------------
+
+
+class HangingSink:
+    """A Redis that accepts the connection but never answers: every call waits, then times out."""
+
+    name = "redis"
+
+    def __init__(self, app: FastAPI, wait_seconds: float = 0.2) -> None:
+        self.app = app
+        self.wait_seconds = wait_seconds
+        self.calls = 0
+        self.job_statuses_at_first_call: list[str] = []
+
+    def notify(self, event_id: uuid.UUID, event_type: str) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            self.job_statuses_at_first_call = sorted(j.status for j in rows(self.app, Job))
+        time.sleep(self.wait_seconds)
+        raise redis.exceptions.TimeoutError("Timeout reading from socket")
+
+
+def test_a_hanging_sink_costs_one_timeout_per_loop_and_never_delays_job_claims(
+    app: FastAPI, org: Org, factory: sessionmaker[Session], clock: FixedClock
+) -> None:
+    for i in range(3):
+        request(app, org, key=f"hang-{i}")
+    sink = HangingSink(app)
+    started = time.monotonic()
+    outcomes = make_runner(factory, clock, sink=sink).run_once()
+    elapsed = time.monotonic() - started
+    assert [o.status for o in outcomes] == ["succeeded"] * 3
+    assert sink.job_statuses_at_first_call == ["succeeded"] * 3  # jobs ran before the sink was touched
+    assert sink.calls == 1 and elapsed < 3 * sink.wait_seconds  # one timeout, not one per event
+    events = sorted(rows(app, OutboxEvent), key=lambda e: e.attempts)
+    assert [(e.attempts, e.last_error_class) for e in events] == [(0, None), (0, None), (1, "sink_unavailable")]
+    assert all(e.dispatched_at is None and e.lease_owner is None for e in events)  # released, never stranded
+
+    recovered = RecordingSink()  # same instant: the released events go now, the failed one waits for its backoff
+    assert publish(factory, clock, recovered) == {"dispatched": 2, "failed": 0}
+    assert sorted(recovered.seen) == sorted(e.id for e in events[:2])
+
+
+# --- Batch claims never outlive their lease (2026-12 audit, F043) -------------------------------------------------
+
+
+def test_a_long_job_does_not_let_queued_jobs_be_reclaimed_and_run_twice(
+    app: FastAPI, org: Org, factory: sessionmaker[Session], clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[uuid.UUID, int]] = []
+    second_worker = make_runner(factory, clock, worker="worker-b")
+    second_outcomes: list[runner.Outcome] = []
+
+    def handler(db: Session, ctx: registry.JobContext, payload: registry.NoopPayload) -> dict[str, Any]:
+        calls.append((ctx.job_id, ctx.attempt))
+        if len(calls) == 1:  # the first job is long: it outlives a lease, renewing its own as ADR-025 requires
+            clock.advance(runner.LEASE + timedelta(seconds=1))
+            registry.keep_alive(ctx)
+            second_outcomes.extend(second_worker.run_once())  # meanwhile another worker polls
+        return {"ok": True}
+
+    spec = registry.JobSpec(
+        "diagnostic.slow", 1, registry.NoopPayload, handler, max_attempts=3, environments=frozenset({"test"})
+    )
+    monkeypatch.setitem(registry.REGISTRY, ("diagnostic.slow", 1), spec)
+    with db(app) as session:
+        for key in ("slow-1", "slow-2"):
+            jobs.enqueue_job(
+                session, organization_id=org.actor.organization_id, environment="test", job_type="diagnostic.slow",
+                schema_version=1, payload={}, idempotency_key=key, clock=clock,
+            )  # fmt: skip
+        session.commit()
+
+    first_outcomes = make_runner(factory, clock, worker="worker-a").run_once()
+    assert [o.status for o in first_outcomes] == ["succeeded"]
+    assert [o.status for o in second_outcomes] == ["succeeded"]
+    assert len(calls) == 2 and len({job_id for job_id, _ in calls}) == 2  # each handler ran exactly once
+    assert all(attempt == 1 for _, attempt in calls)
+    assert sorted((j.status, j.attempts) for j in rows(app, Job)) == [("succeeded", 1), ("succeeded", 1)]
