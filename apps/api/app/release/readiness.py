@@ -106,6 +106,11 @@ def checks(db: Session, org: uuid.UUID, settings: Settings, now: datetime) -> li
     out.append(_attestation_check(db, org, "meta_business_verification", now,
                                   "Meta business verification is not observable here; the owner must attest it",
                                   "owner"))  # fmt: skip
+    # RELEASE-01 "identity/permissions": the production app's messaging permissions (whatsapp_business_messaging,
+    # whatsapp_business_management on this WABA) are not observable without a live token call; the owner attests them.
+    out.append(_attestation_check(db, org, "meta_app_permissions", now,
+                                  "the Meta app's production messaging permissions are not observable here; the owner"
+                                  " must attest them", "owner"))  # fmt: skip
 
     # 2. A real test message was received (WATEST-10): local signed evidence, or an attestation from the separate
     #    non-production deployment where the P5.3 test ran.

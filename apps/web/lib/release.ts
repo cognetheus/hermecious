@@ -31,10 +31,26 @@ export type Authorization = {
   expired: boolean;
 };
 
+export type PilotSend = {
+  id: string;
+  state: string;
+  denial_reason: string | null;
+  delivery: { status: string; conflict: string | null } | null;
+  template: { name: string; language: string; category: string };
+  contact: string;
+  created_at: string;
+  provider_message_id: string | null;
+  error_class: string | null;
+};
+
+export type PilotCapacity = { used_today: number; business_hours: string; next_business_window: string };
+
 export type Readiness = {
   assessment: Assessment | null;
   attestations: Attestation[];
   authorizations: Authorization[];
+  pilot_capacity: PilotCapacity;
+  recent_pilot_sends: PilotSend[];
   live_gate: string;
   banner: string;
   acknowledgement: string;
@@ -49,6 +65,7 @@ export const STATUS_LABEL: Record<Assessment["status"], string> = {
 
 export const ATTESTATION_KINDS = [
   ["meta_business_verification", "Meta business verification"],
+  ["meta_app_permissions", "Meta app production messaging permissions"],
   ["pakistan_legal_review", "Pakistan-local legal review"],
   ["real_test_receipt", "Real test receipt (WATEST-10, from the test deployment)"],
   ["operations_readiness", "Monitoring, backups, kill switch and rollback drill"],

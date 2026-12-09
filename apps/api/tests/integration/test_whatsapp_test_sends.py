@@ -49,12 +49,15 @@ class FakeGraph:
         self.calls: list[dict[str, Any]] = []
         self.template_override: dict[str, Any] | None = None
         self.catalog_error: tuple[int, bytes] | None = None
+        self.during_catalog: Any = None  # runs inside the template GET (e.g. a commit from another session)
 
     def request_json(
         self, method: str, url: str, *, body: Any = None, query: Any = None, bearer: str | None = None
     ) -> tuple[int, bytes]:
         self.calls.append({"method": method, "url": url, "body": body, "query": dict(query or {})})
         if method == "GET" and url.endswith("/message_templates"):
+            if self.during_catalog is not None:
+                self.during_catalog()
             if self.catalog_error is not None:
                 return self.catalog_error
             if self.template_override is not None:
@@ -495,3 +498,142 @@ def test_watest_10_a_fake_graph_receipt_is_never_real_evidence(
         session.commit()
         checks = {c.code: c for c in readiness.checks(session, org.id, app.state.settings, app.state.clock.now())}
         assert checks["real_test_receipt"].status == "VERIFIED"
+
+
+# --- audit group G14 -----------------------------------------------------------------------------------------------
+
+APPROVED_PING = {
+    "id": "900000000000001", "name": "hermecious_test_ping", "language": "en_US", "category": "UTILITY",
+    "status": "APPROVED", "components": [{"type": "BODY", "text": "Hello {{1}}, this is a Hermecious test message."}],
+}  # fmt: skip
+
+
+def audits(app: FastAPI, target: str) -> list[tuple[str, str | None, str]]:
+    with db(app) as session:
+        rows = session.execute(
+            text("SELECT action_type, request_id, details_json::text FROM action_audits WHERE target_id = :t"
+                 " ORDER BY recorded_at, id"), {"t": target},
+        ).all()  # fmt: skip
+    return [(r[0], r[1], r[2]) for r in rows]
+
+
+@pytest.mark.parametrize("change_during_check", ["suppressed", "revoked"])
+def test_watest_04_a_stop_or_revocation_committed_during_the_meta_check_blocks_the_send(
+    app: FastAPI, org: Org, flow: Flow, graph: FakeGraph, change_during_check: str
+) -> None:
+    recipient, template = flow.ready()
+    created = flow.preview(recipient, template).json()
+
+    done: list[bool] = []
+
+    def change() -> None:  # another session commits while confirm waits for Meta's catalog (first page only)
+        if done:
+            return
+        done.append(True)
+        with db(app) as session:
+            if change_during_check == "suppressed":
+                key_id, key = contacts_service.keyring(app.state.settings).current
+                session.execute(
+                    text("INSERT INTO suppression_entries (id, organization_id, channel, key_id, address_digest,"
+                         " address_hint, reason, created_by, created_at) VALUES (:i, :o, 'whatsapp', :k, :d, :h,"
+                         " 'opt_out', :u, now())"),
+                    {"i": uuid.uuid4(), "o": org.id, "k": key_id, "d": addresses.digest(key, TEST_NUMBER),
+                     "h": addresses.mask(TEST_NUMBER), "u": org.owner},
+                )  # fmt: skip
+            else:
+                session.execute(text("UPDATE provider_test_recipients SET status = 'revoked', revoked_at = now(),"
+                                     " version = version + 1"))  # fmt: skip
+            session.commit()
+
+    graph.during_catalog = change
+    denied = flow.confirm(created)
+    expected = "recipient_suppressed" if change_during_check == "suppressed" else "recipient_revoked"
+    assert denied.status_code == 409 and expected in denied.json()["error"]["message"], denied.text
+    assert graph.posts() == []
+    with db(app) as session:
+        assert session.scalar(text("SELECT count(*) FROM inbox_threads")) == 0  # a denied send leaves no thread
+        assert session.scalar(select(ProviderTestSend.state)) == "denied"
+
+
+def test_watest_02_a_recategorized_template_is_denied_at_confirm(app: FastAPI, flow: Flow, graph: FakeGraph) -> None:
+    recipient, template = flow.ready()
+    created = flow.preview(recipient, template).json()
+    graph.template_override = APPROVED_PING | {"category": "MARKETING"}  # same components, new category
+    changed = flow.confirm(created)
+    assert changed.status_code == 409 and "template_changed" in changed.json()["error"]["message"]
+    other = flow.preview(recipient, template, ["Again"]).json()
+    graph.template_override = APPROVED_PING | {"id": "900000000000999"}  # same name, another template
+    replaced = flow.confirm(other)
+    assert replaced.status_code == 409 and "template_changed" in replaced.json()["error"]["message"]
+    graph.template_override = APPROVED_PING  # unchanged: the control case still sends
+    assert flow.confirm(flow.preview(recipient, template, ["Third"]).json()).json()["state"] == "provider_accepted"
+    assert len(graph.posts()) == 1
+
+
+def test_watest_03_denials_expiries_and_cancellations_are_audited_without_the_number(
+    app: FastAPI, client: TestClient, flow: Flow, graph: FakeGraph
+) -> None:
+    recipient, template = flow.ready()
+    denied = flow.preview(recipient, template).json()
+    configure(app, whatsapp_test_outbound_enabled=False)
+    assert flow.confirm(denied).status_code == 409
+    configure(app)
+    cancelled = flow.preview(recipient, template, ["Cancel"]).json()
+    assert client.post(f"{API}/test-sends/{cancelled['id']}/cancel",
+                       headers=mutation_headers(flow.operator)).status_code == 200  # fmt: skip
+    expired = flow.preview(recipient, template, ["Expire"]).json()
+    app.state.clock.advance(timedelta(minutes=11))
+    flow.owner[0].cookies.clear()
+    flow.owner = (flow.owner[0], logged_in(flow.owner[0], "owner@r.example"))
+    assert "expired" in flow.confirm(expired).json()["error"]["message"]
+    for send, action in ((denied, "whatsapp.test_send_denied"), (cancelled, "whatsapp.test_send_cancelled"),
+                         (expired, "whatsapp.test_send_expired")):  # fmt: skip
+        rows = [r for r in audits(app, send["id"]) if r[0] == action]
+        assert len(rows) == 1, (action, audits(app, send["id"]))
+        assert rows[0][1]  # the request id of the attempt
+        assert TEST_NUMBER not in rows[0][2] and TEST_DIGITS not in rows[0][2]
+    assert '"test_outbound_disabled"' in next(r[2] for r in audits(app, denied["id"]) if r[0].endswith("denied"))
+    assert graph.posts() == []
+
+
+def test_watest_02_catalog_sync_is_rate_limited(app: FastAPI, flow: Flow, graph: FakeGraph) -> None:
+    assert flow.sync().status_code == 200
+    again = flow.sync()
+    assert again.status_code == 429 and int(again.headers["retry-after"]) >= 1
+    assert len([c for c in graph.calls if c["method"] == "GET"]) == 2  # the two pages of the first sync only
+    app.state.clock.advance(timedelta(seconds=61))
+    flow.owner[0].cookies.clear()
+    flow.owner = (flow.owner[0], logged_in(flow.owner[0], "owner@r.example"))
+    assert flow.sync().status_code == 200
+
+
+def test_watest_06_diagnostics_show_trace_ids_check_and_acceptance_times_and_the_previewed_text(
+    app: FastAPI, flow: Flow, graph: FakeGraph
+) -> None:
+    recipient, template = flow.ready()
+    created = flow.preview(recipient, template).json()
+    assert flow.confirm(created).json()["state"] == "provider_accepted"
+    shown = flow.client.get(f"{API}/test-sends/{created['id']}").json()
+    assert shown["template_checked_at"] and shown["accepted_at"]
+    actions = sorted(a["action"] for a in shown["audit"])  # the fixed test clock gives both the same time
+    assert actions == ["whatsapp.test_send_confirmed", "whatsapp.test_send_previewed"]
+    assert all(a["request_id"] for a in shown["audit"])
+    assert shown["preview_text"] == "Hello Owner, this is a Hermecious test message."
+    assert shown["catalog_changed_since_preview"] is False
+    app.state.clock.advance(timedelta(minutes=2))
+    flow.owner[0].cookies.clear()
+    flow.owner = (flow.owner[0], logged_in(flow.owner[0], "owner@r.example"))
+    graph.template_override = APPROVED_PING | {"components": [{"type": "BODY", "text": "New wording {{1}}."}]}
+    assert flow.sync().status_code == 200  # Meta edited the template; the catalog row is updated in place
+    later = flow.client.get(f"{API}/test-sends/{created['id']}").json()
+    assert later["preview_text"] is None and later["catalog_changed_since_preview"] is True  # never the new text
+
+
+def test_watest_09_connection_status_reports_the_deployment_flag(app: FastAPI, flow: Flow) -> None:
+    status_view = flow.client.get(f"{API}/connection").json()
+    assert status_view["live_outbound_enabled"] is app.state.settings.live_outbound_enabled is False
+    assert "off" in status_view["production_outreach"]
+    app.state.settings = app.state.settings.model_copy(update={"live_outbound_enabled": True})
+    flagged = flow.client.get(f"{API}/connection").json()
+    assert flagged["live_outbound_enabled"] is True and "enabled" in flagged["production_outreach"]
+    assert flow.sync().status_code == 409  # and test sending refuses to run beside it

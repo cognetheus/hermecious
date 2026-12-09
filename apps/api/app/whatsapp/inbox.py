@@ -250,14 +250,14 @@ def _inbound(
     )  # fmt: skip
     if created is None:
         return  # this logical message was already recorded: no second side effect
-    inbox.touch(
+    inbox.project_inbound(
         db,
         org=org,
         party=inbox.Party(connection.id, n["sender_key_id"], n["sender_digest"], n["sender_hint"]),
         at=item.provider_timestamp,
-        inbound_seq=item.arrival_seq,
+        message_id=created,
         now=now,
-    )  # the P5.4 thread, in the same transaction as the message
+    )  # the P5.4 thread and this message's position in it, in the same transaction as the message
     intent.record_safely(db, created, item, keys, now)  # P6.1: an observation for review; a fault never loses it
     if contact is not None:  # verified service-window provenance only: max(prior, this), never marketing consent
         db.execute(

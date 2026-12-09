@@ -3,8 +3,10 @@
 - **Threads** are touched in the same transaction as the fact they reflect: the P5.2 processor (inbound) and the
   P5.3 reservation (test outbound). `rebuild` recomputes them from the source tables. Every write only moves
   values forward, so all three converge.
-- **Unread** is derived from P5.2 arrival order (`arrival_seq > reviewed_through_seq`), never a counter: redelivery
-  cannot double it, and a backdated message that arrives after a review is still unread.
+- **Unread** is derived from projection order (`InboxPosition.seq > reviewed_through_seq`), never a counter of
+  unread messages: each inbound message gets the next position of its thread under the thread row lock, once.
+  Redelivery cannot double it, and any message projected after a review is unread, including a backdated one and
+  one that P5.2 received earlier but projected late (parked and re-queued, or held by a killed worker).
 - **Text** is unsealed only for the timeline response, and only within `content.RETENTION`.
 """
 
@@ -29,7 +31,7 @@ from app.contacts.addresses import Keyring
 from app.contacts.models import Contact, SuppressionEntry
 from app.core.clock import Clock
 from app.core.errors import NotFound, Unprocessable
-from app.inbox.models import InboxThread
+from app.inbox.models import InboxPosition, InboxThread
 from app.jobs import service as job_service
 from app.whatsapp import content
 from app.whatsapp.models import (
@@ -85,6 +87,46 @@ def touch(db: Session, *, org: uuid.UUID, party: Party, at: datetime, inbound_se
     )
 
 
+def lock_thread(db: Session, *, org: uuid.UUID, party: Party, at: datetime, now: datetime) -> InboxThread:
+    """Touch the party's thread and hold its row lock until the caller commits or rolls back."""
+    touch(db, org=org, party=party, at=at, inbound_seq=0, now=now)
+    thread = db.scalar(
+        select(InboxThread)
+        .where(InboxThread.provider_connection_id == party.connection_id, InboxThread.party_key_id == party.key_id,
+               InboxThread.party_digest == party.digest)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )  # fmt: skip
+    assert thread is not None  # noqa: S101  # the upsert above created or kept it
+    return thread
+
+
+def _party_positions(party: Party) -> Any:
+    return (
+        select(func.coalesce(func.max(InboxPosition.seq), 0))
+        .join(ProviderInboundMessage, ProviderInboundMessage.id == InboxPosition.message_id)
+        .where(ProviderInboundMessage.provider_connection_id == party.connection_id,
+               ProviderInboundMessage.sender_key_id == party.key_id,
+               ProviderInboundMessage.sender_digest == party.digest)
+    )  # fmt: skip
+
+
+def project_inbound(
+    db: Session, *, org: uuid.UUID, party: Party, at: datetime, message_id: uuid.UUID, now: datetime
+) -> int:
+    """Give a newly recorded inbound message the next position of its thread, under the thread row lock, in the
+    caller's transaction. Returns the position (an existing one if this message was already positioned)."""
+    thread = lock_thread(db, org=org, party=party, at=at, now=now)
+    existing = db.scalar(select(InboxPosition.seq).where(InboxPosition.message_id == message_id))
+    if existing is not None:
+        return int(existing)
+    seq = max(thread.last_inbound_seq, int(db.scalar(_party_positions(party)) or 0)) + 1
+    db.add(InboxPosition(message_id=message_id, organization_id=org, seq=seq))
+    thread.last_inbound_seq, thread.updated_at, thread.version = seq, now, thread.version + 1
+    db.flush()
+    return seq
+
+
 def purge_expired(db: Session, org: uuid.UUID, connection_id: uuid.UUID, now: datetime) -> int:
     """Strip sealed text older than the retention period (the signed fact and its metadata stay)."""
     result = db.execute(
@@ -105,15 +147,27 @@ def rebuild(db: Session, org: uuid.UUID, connection_id: uuid.UUID, now: datetime
     """Recompute every thread of a connection from the immutable sources, in one transaction (the caller commits).
 
     Running it any number of times, or concurrently with the processor, yields the same rows: it never moves a
-    value backwards and never touches review state.
+    value backwards and never touches review state. Positions are kept, so a lost thread gets the same values back;
+    a message without a position (none is ever committed without one) is positioned here, in arrival order.
     """
+    unpositioned = db.execute(
+        select(ProviderInboundMessage)
+        .join(ProviderEventItem, ProviderEventItem.id == ProviderInboundMessage.event_item_id)
+        .outerjoin(InboxPosition, InboxPosition.message_id == ProviderInboundMessage.id)
+        .where(ProviderInboundMessage.organization_id == org,
+               ProviderInboundMessage.provider_connection_id == connection_id, InboxPosition.message_id.is_(None))
+        .order_by(ProviderEventItem.arrival_seq)
+    ).scalars().all()  # fmt: skip
+    for m in unpositioned:
+        party = Party(connection_id, m.sender_key_id, m.sender_digest, m.sender_hint)
+        project_inbound(db, org=org, party=party, at=m.provider_timestamp, message_id=m.id, now=now)
     inbound = db.execute(
         select(
             ProviderInboundMessage.sender_key_id, ProviderInboundMessage.sender_digest,
             func.max(ProviderInboundMessage.sender_hint), func.max(ProviderInboundMessage.provider_timestamp),
-            func.max(ProviderEventItem.arrival_seq),
+            func.max(InboxPosition.seq),
         )
-        .join(ProviderEventItem, ProviderEventItem.id == ProviderInboundMessage.event_item_id)
+        .join(InboxPosition, InboxPosition.message_id == ProviderInboundMessage.id)
         .where(ProviderInboundMessage.organization_id == org,
                ProviderInboundMessage.provider_connection_id == connection_id)
         .group_by(ProviderInboundMessage.sender_key_id, ProviderInboundMessage.sender_digest)
@@ -149,12 +203,15 @@ def _decode(cursor: str | None) -> tuple[datetime, uuid.UUID] | None:
     if cursor is None:
         return None
     try:
-        at, row_id = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+        decoded = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+        if not (isinstance(decoded, list) and len(decoded) == 2 and all(isinstance(v, str) for v in decoded)):
+            raise ValueError
+        at, row_id = decoded
         parsed = datetime.fromisoformat(at)
         if parsed.tzinfo is None:
             raise ValueError
         return parsed, uuid.UUID(row_id)
-    except (ValueError, TypeError, binascii.Error, json.JSONDecodeError):
+    except (ValueError, TypeError, AttributeError, UnicodeDecodeError, binascii.Error, json.JSONDecodeError):
         raise Unprocessable("CURSOR_INVALID: use the cursor returned by the previous page") from None
 
 
@@ -162,12 +219,12 @@ def _unread() -> Any:
     return (
         select(func.count())
         .select_from(ProviderInboundMessage)
-        .join(ProviderEventItem, ProviderEventItem.id == ProviderInboundMessage.event_item_id)
+        .join(InboxPosition, InboxPosition.message_id == ProviderInboundMessage.id)
         .where(
             ProviderInboundMessage.provider_connection_id == InboxThread.provider_connection_id,
             ProviderInboundMessage.sender_key_id == InboxThread.party_key_id,
             ProviderInboundMessage.sender_digest == InboxThread.party_digest,
-            ProviderEventItem.arrival_seq > InboxThread.reviewed_through_seq,
+            InboxPosition.seq > InboxThread.reviewed_through_seq,
         )
         .correlate(InboxThread)
         .scalar_subquery()
@@ -277,12 +334,12 @@ def message_text(
 
 
 def _inbound_entry(
-    m: ProviderInboundMessage, item: ProviderEventItem, keys: Keyring | None, now: datetime
+    m: ProviderInboundMessage, item: ProviderEventItem, seq: int, keys: Keyring | None, now: datetime
 ) -> dict[str, Any]:
     sealed = item.normalized_json.get("sealed_text")
     text, state = message_text(m, item, keys, now)
     return {
-        "type": "inbound", "id": str(m.id), "at": m.provider_timestamp.isoformat(), "seq": item.arrival_seq,
+        "type": "inbound", "id": str(m.id), "at": m.provider_timestamp.isoformat(), "seq": seq,
         "kind": m.kind, "text": text, "content": state,
         "truncated": bool(sealed.get("truncated")) if text is not None and isinstance(sealed, dict) else False,
         "stop_signal": m.stop_signal, "provenance": "verified_inbound",
@@ -330,8 +387,9 @@ def timeline(
     thread = _thread(db, org, thread_id)
     cut = _decode(before)
     inbound_q = (
-        select(ProviderInboundMessage, ProviderEventItem)
+        select(ProviderInboundMessage, ProviderEventItem, InboxPosition.seq)
         .join(ProviderEventItem, ProviderEventItem.id == ProviderInboundMessage.event_item_id)
+        .join(InboxPosition, InboxPosition.message_id == ProviderInboundMessage.id)
         .where(ProviderInboundMessage.organization_id == org,
                ProviderInboundMessage.provider_connection_id == thread.provider_connection_id,
                ProviderInboundMessage.sender_key_id == thread.party_key_id,
@@ -356,12 +414,12 @@ def timeline(
     outbound = db.scalars(
         outbound_q.order_by(ProviderTestSend.confirmed_at.desc(), ProviderTestSend.id.desc()).limit(limit + 1)
     ).all()
-    merged: list[tuple[datetime, uuid.UUID, Any]] = [(m.provider_timestamp, m.id, (m, e)) for m, e in inbound]
+    merged: list[tuple[datetime, uuid.UUID, Any]] = [(m.provider_timestamp, m.id, (m, e, q)) for m, e, q in inbound]
     merged += [(s.confirmed_at, s.id, s) for s in outbound if s.confirmed_at is not None]
     merged.sort(key=lambda r: (r[0], str(r[1])), reverse=True)
     page = merged[:limit]
     entries = [
-        _inbound_entry(src[0], src[1], keys, now) if isinstance(src, tuple) else _outbound_entry(db, src)
+        _inbound_entry(src[0], src[1], int(src[2]), keys, now) if isinstance(src, tuple) else _outbound_entry(db, src)
         for _at, _id, src in reversed(page)
     ]
     from app.intent import service as intent  # noqa: PLC0415  # intent depends on this module
