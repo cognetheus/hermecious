@@ -7,3 +7,5 @@
 !app/
 !tests/
 **/__pycache__
+# Last, so no `!` re-include above can bring back an env file at any depth.
+**/.env*

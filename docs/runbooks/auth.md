@@ -74,7 +74,7 @@ Unsafe-method routes are **owner-only** unless the route declares `@allow_roles(
 |---|---|
 | Login returns 403 | The browser origin is not in `HERMECIOUS_ALLOWED_ORIGINS` (check host *and* port), or the request is not `application/json` |
 | Mutations return 403 | Missing or stale `X-CSRF-Token` (fetch a fresh one from `/api/v1/auth/csrf`), or a disallowed origin |
-| `refusing to start: ... HERMECIOUS_SESSION_COOKIE_SECURE` | Production requires `true` (and HTTPS) |
+| Startup log event `config.invalid` whose `context.settings` names `HERMECIOUS_SESSION_COOKIE_SECURE` | Production requires `true` (and HTTPS) |
 | Locked out after failed attempts | Wait for `Retry-After` (at most 15 min) |
 
 Events to grep for (no personal data is logged): `auth.login_succeeded`, `auth.login_denied`, `auth.logout`, `auth.session_rejected`, `auth.session_revoked`, `auth.csrf_rejected`, `auth.forbidden`.

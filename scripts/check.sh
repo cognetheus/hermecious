@@ -38,9 +38,18 @@ step() { # step <name> <command...>
 api() { (cd "$root/apps/api" && "$@"); }
 web() { (cd "$root/apps/web" && "$@"); }
 
+# ShellCheck is pinned to one release by image digest (a multi-arch manifest list), so local runs and CI lint with
+# the same version; a host `shellcheck` of another version reports different codes (SC2317 vs SC2329). Read-only
+# mount, no network.
+shellcheck_version=0.9.0
+shellcheck_image="koalaman/shellcheck:v$shellcheck_version@sha256:f35e8987b02760d4e76fc99a68ad5c42cc10bb32f3dd2143a3cf92f1e5446a45"
+pinned_shellcheck() {
+  docker run --rm --network none -v "$root:/mnt:ro" -w /mnt "$shellcheck_image" "$@"
+}
+
 step "repo: verify-setup" bash scripts/verify-setup.sh
 step "repo: verify-setup tests" bash scripts/verify-setup.test.sh
-step "repo: shellcheck" shellcheck scripts/*.sh
+step "repo: shellcheck $shellcheck_version (pinned image)" pinned_shellcheck scripts/*.sh
 step "repo: compose config" env HERMECIOUS_ENV=test HERMECIOUS_ALLOWED_ORIGINS=http://localhost:3000 POSTGRES_USER=check POSTGRES_PASSWORD=check POSTGRES_DB=check_test \
   docker compose --env-file /dev/null --profile test config --quiet
 
