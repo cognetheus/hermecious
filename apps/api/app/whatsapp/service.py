@@ -3,6 +3,7 @@
 import uuid
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.accounts import management
@@ -48,6 +49,13 @@ def bind_connection(db: Session, *, actor: Actor, clock: Clock, settings: Settin
     now = clock.now()
     if taken is not None and taken.organization_id != actor.organization_id:
         raise Conflict("this phone-number ID is bound to another organization")
+    own = db.scalar(
+        select(ProviderConnection)
+        .where(ProviderConnection.organization_id == actor.organization_id, ProviderConnection.provider == PROVIDER)
+        .with_for_update()
+    )
+    if own is not None and own.phone_number_id != phone:  # never a silent re-point to another number
+        raise Conflict("this organization is already bound to another phone-number ID")
     if taken is None:
         taken = ProviderConnection(
             organization_id=actor.organization_id, provider=PROVIDER, waba_id=waba, phone_number_id=phone,
@@ -62,7 +70,11 @@ def bind_connection(db: Session, *, actor: Actor, clock: Clock, settings: Settin
     ):
         taken.waba_id, taken.graph_version, taken.mode = waba, settings.whatsapp_graph_version, settings.whatsapp_mode
         taken.updated_at, taken.version = now, taken.version + 1
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:  # a concurrent bind won the unique (phone) or (organization) constraint
+        db.rollback()
+        raise Conflict("this phone-number ID or organization was bound concurrently") from None
     management._audit(db, actor, clock, "whatsapp.connection_bound", taken.id,
                       {"mode": taken.mode, "graph_version": taken.graph_version, "version": taken.version},
                       target_type="provider_connection")  # fmt: skip

@@ -82,23 +82,32 @@ class SendResult(_Strict):
     received_at_utc: AwareDatetime
 
 
+# The inbound DTOs are at least as strict as the P5.2 webhook normalizer (`webhook.Item`, which is what the inbox
+# stores today): printable provider ids of at most 256 characters, digit-only phone ids, a keyed sender digest and
+# the item's sha256 logical key as the dedupe key.
+ProviderId = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[!-~]+$")]
+MetaPhoneId = Annotated[str, Field(pattern=r"^[0-9]{5,20}$")]
+DedupeKey = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
 class DeliveryUpdate(_Strict):
-    provider_message_id: str
-    phone_number_id: str
+    provider_message_id: ProviderId
+    phone_number_id: MetaPhoneId
     status: Literal["sent", "delivered", "read", "failed", "unknown"]
     provider_timestamp_utc: AwareDatetime
-    error_code: str | None = None
-    dedupe_key: str
+    error_code: Annotated[str, Field(pattern=r"^[0-9]{1,16}$")] | None = None
+    dedupe_key: DedupeKey
 
 
 class IncomingMessage(_Strict):
-    provider_message_id: str
-    phone_number_id: str
-    sender_identity_ref: str  # keyed digest (P4.3); never the raw number
+    provider_message_id: ProviderId
+    phone_number_id: MetaPhoneId
+    # keyed digest (P4.3); never the raw number
+    sender_identity_ref: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     provider_timestamp_utc: AwareDatetime
     kind: Literal["text", "image", "document", "interactive", "unsupported"]
-    safe_content_ref: str | None
-    dedupe_key: str
+    safe_content_ref: Annotated[str, Field(min_length=1, max_length=256)] | None
+    dedupe_key: DedupeKey
 
 
 class TemplateDescriptor(_Strict):

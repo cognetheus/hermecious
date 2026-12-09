@@ -264,9 +264,15 @@ def _thread(db: Session, org: uuid.UUID, thread_id: uuid.UUID, *, lock: bool = F
 def message_text(
     m: ProviderInboundMessage, item: ProviderEventItem, keys: Keyring | None, now: datetime
 ) -> tuple[str | None, str]:
-    """(text, state): `available`, `not_text`, `expired`, `not_retained` or `unreadable` (ADR-029)."""
+    """(text, state): `available`, `not_text`, `empty`, `expired`, `not_retained` or `unreadable` (ADR-029).
+
+    `empty` is a text message whose payload had no text (an empty or non-string body): there was nothing to seal,
+    so it must never read as "no content key was configured".
+    """
     if m.kind != "text":
         return None, "not_text"
+    if not m.text_length:
+        return None, "empty"
     if m.provider_timestamp < now - content.RETENTION:
         return None, "expired"
     sealed = item.normalized_json.get("sealed_text")

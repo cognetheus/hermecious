@@ -1,12 +1,14 @@
 """Meta webhook endpoints (P5.2, ADR-027). Public by design (Meta has no session); authenticated by HMAC.
 
 - `GET  /api/v1/integrations/whatsapp/webhook`: subscription challenge (constant-time verify-token check).
-- `POST /api/v1/integrations/whatsapp/webhook`: raw body capped, `X-Hub-Signature-256` verified before parsing,
-  stored durably, then 200. Storage failure → 503 (Meta retries). Nothing here replies or sends.
+- `POST /api/v1/integrations/whatsapp/webhook`: raw body capped in size and read time (408 after
+  `BODY_READ_TIMEOUT_SECONDS`), `X-Hub-Signature-256` verified before parsing, stored durably, then 200.
+  Storage failure → 503 (Meta retries). Nothing here replies or sends.
 
 Request logs record the path only (never the query string, so the verify token is not logged) and never a body.
 """
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, Request
@@ -22,6 +24,10 @@ from app.whatsapp import inbox, webhook
 router = APIRouter(prefix="/api/v1/integrations/whatsapp", tags=["whatsapp-webhook"])
 logger = logging.getLogger("app.whatsapp")
 NO_STORE = {"Cache-Control": "no-store"}
+# Batch 08 §P5.2.1: a request timeout. A client that stalls or trickles the body is cut off before the signature
+# check, holding nothing. Meta sends small batches in one go. Connection caps belong to the HTTPS terminator
+# (runbook §1).
+BODY_READ_TIMEOUT_SECONDS = 10.0
 
 
 @router.get("/webhook")
@@ -61,7 +67,11 @@ async def receive(request: Request, settings: AppSettings, clock: AppClock) -> R
     declared = request.headers.get("content-length")
     if declared is not None and declared.isdigit() and int(declared) > webhook.MAX_BODY_BYTES:
         return _refuse(413, "payload_invalid")
-    raw = await _bounded_body(request)
+    try:
+        raw = await asyncio.wait_for(_bounded_body(request), BODY_READ_TIMEOUT_SECONDS)
+    except TimeoutError:
+        logger.warning("whatsapp.webhook_body_timeout")
+        return _refuse(408, "payload_invalid")  # nothing read is kept; a genuine sender retries
     if raw is None:
         return _refuse(413, "payload_invalid")
     if not webhook.valid_signature(secret.get_secret_value(), raw, request.headers.get("x-hub-signature-256")):

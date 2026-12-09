@@ -548,3 +548,195 @@ def test_wahook_fixture_files_parse_as_specified(app: FastAPI, client: TestClien
         "read", "failed_after_delivered",
     )  # fmt: skip
     assert "webhook_unmapped" in quarantined  # the wrong-WABA delivery stored no tenant data
+
+
+# --- audit G13 additions ---------------------------------------------------------------------------------------------
+
+
+def test_wahook_08_signed_pathological_bodies_never_500_and_never_lose_a_sibling_stop(
+    app: FastAPI, client: TestClient, org: Org
+) -> None:  # F150
+    for n, stamp in enumerate(("99999999999999", "-99999999999999", "999999999999999999999")):
+        bad = message(f"wamid.SYNOOR00000{n}", sender=STRANGER)
+        bad["timestamp"] = stamp
+        stop = message(f"wamid.SYNOORSTOP0{n}", text="STOP")
+        response = post(client, envelope(change(messages=(stop, bad))))
+        assert (response.status_code, response.json()["accepted"]) == (200, 1), stamp
+    deep = b"[" * 100_000 + b"]" * 100_000
+    long_int = b'{"object": "whatsapp_business_account", "entry": [' + b"9" * 5000 + b"]}"
+    for raw in (deep, long_int):
+        response = post(client, raw)
+        assert (response.status_code, response.json()["accepted"]) == (200, 0)
+    drain(app)
+    with db(app) as session:
+        reasons = [str(r) for r in session.scalars(select(ProviderWebhookEnvelope.quarantine_reason).where(
+            ProviderWebhookEnvelope.parse_status == "quarantined"))]  # fmt: skip
+        parked = list(session.scalars(select(ProviderEventItem.error_class).where(
+            ProviderEventItem.processing_status == "quarantined")))  # fmt: skip
+    assert reasons == ["payload_invalid", "payload_invalid"]
+    assert parked == ["timestamp_invalid"] * 3  # each bad sibling is parked as evidence
+    assert count(app, ProviderInboundMessage) == 3 and count(app, SuppressionEntry) == 1  # the STOP was honoured
+
+
+def test_wahook_07_a_late_arriving_earlier_sent_never_hides_a_later_failed(
+    app: FastAPI, client: TestClient, org: Org
+) -> None:  # F151
+    wamid = "wamid.SYNOUT000072"
+    post(client, envelope(change(statuses=(status(wamid, "failed", 1, code=131026),))))  # provider time T+
+    drain(app)
+    post(client, envelope(change(statuses=(status(wamid, "sent", 3),))))  # provider time T, delivered later
+    drain(app)
+    with db(app) as session:
+        row = session.scalar(select(ProviderMessageStatus).where(ProviderMessageStatus.provider_message_id == wamid))
+    assert row is not None and (row.status, row.conflict, row.conflict_reason, row.observations) == (
+        "failed", False, None, 2,
+    )  # fmt: skip
+
+
+def test_wahook_06_a_delivery_over_one_job_batch_is_fully_processed_without_another_delivery(
+    app: FastAPI, client: TestClient, org: Org
+) -> None:  # F152
+    total = inbox.BATCH + 10
+    changes = [
+        change(statuses=tuple(status(f"wamid.SYNMANY{n:06d}", "sent", 2) for n in range(start, min(start + 70, total))))
+        for start in range(0, total, 70)
+    ]
+    assert post(client, envelope(*changes)).json()["accepted"] == total
+    drain(app)
+    assert count(app, ProviderEventItem, processing_status="processed") == total
+    assert count(app, ProviderEventItem, processing_status="pending") == 0
+    assert count(app, ProviderMessageStatus) == total
+
+
+def test_wahook_06_requeue_resumes_a_pending_backlog_left_by_a_pause_or_a_dead_job(
+    app: FastAPI, client: TestClient, org: Org, monkeypatch: pytest.MonkeyPatch
+) -> None:  # F152
+    from app.core.errors import DependencyUnavailable  # noqa: PLC0415
+
+    owner = TestClient(app, raise_server_exceptions=False)
+    csrf = logged_in(owner, "owner@r.example")
+    url = "/api/v1/integrations/whatsapp/inbox/requeue"
+    post(client, envelope(change(messages=(message("wamid.SYNRESUME001", sender=STRANGER),))))
+    monkeypatch.setenv("HERMECIOUS_WHATSAPP_INBOX_PAUSED", "true")
+    drain(app)  # the job is consumed while paused
+    monkeypatch.delenv("HERMECIOUS_WHATSAPP_INBOX_PAUSED")
+    drain(app)
+    assert count(app, ProviderEventItem, processing_status="pending") == 1  # stranded: no job left
+    assert owner.post(url, headers=mutation_headers(csrf)).json() == {"requeued": 0}  # nothing was failed...
+    drain(app)
+    assert count(app, ProviderInboundMessage) == 1  # ...but the pending backlog was resumed
+    real_inbound = inbox._inbound
+
+    def storage_down(*_args: Any) -> None:
+        raise DependencyUnavailable()
+
+    monkeypatch.setattr(inbox, "_inbound", storage_down)
+    post(client, envelope(change(messages=(message("wamid.SYNRESUME002", sender=STRANGER),))))
+    for _ in range(10):  # every attempt fails transiently until the job is dead
+        worker(app).run_once()
+        app.state.clock.advance(timedelta(hours=1))
+    with db(app) as session:
+        dead = list(session.scalars(select(Job.status).where(Job.job_type == inbox.JOB_TYPE, Job.status == "dead")))
+    assert dead == ["dead"] and count(app, ProviderEventItem, processing_status="pending") == 1
+    monkeypatch.setattr(inbox, "_inbound", real_inbound)
+    owner.cookies.clear()  # hours passed on the fixed clock: sign in again
+    csrf = logged_in(owner, "owner@r.example")
+    assert owner.post(url, headers=mutation_headers(csrf)).json() == {"requeued": 0}
+    drain(app)
+    assert count(app, ProviderInboundMessage) == 2 and count(app, ProviderEventItem, processing_status="pending") == 0
+
+
+def test_wahook_09_a_signed_stop_parked_for_its_timestamp_still_suppresses(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:  # F153
+    contact = known_contact(app, client, org, operator)
+    future = message("wamid.SYNQSTOP0001", text="STOP", minutes_ago=-60)  # clock skew: 1 h ahead
+    missing = message("wamid.SYNQSTOP0002", sender=STRANGER, text="unsubscribe")
+    del missing["timestamp"]
+    not_stop = message("wamid.SYNQSTOP0003", sender="920000000777", text="hello", minutes_ago=-60)
+    received = post(client, envelope(change(messages=(future, missing, not_stop))))
+    assert received.json()["accepted"] == 0  # all three are parked as evidence
+    assert post(client, envelope(change(messages=(future, missing, not_stop)))).json()["accepted"] == 0  # redelivery
+    drain(app)
+    with db(app) as session:
+        suppressions = list(session.scalars(select(SuppressionEntry)))
+        audits = session.scalar(text(
+            "SELECT count(*) FROM action_audits WHERE action_type = 'contact.suppressed'"
+            " AND details_json->>'source' = 'whatsapp_inbound_stop_quarantined'"
+        ))  # fmt: skip
+    assert len(suppressions) == 2 and {s.reason for s in suppressions} == {"opt_out"}
+    assert {str(s.contact_id) if s.contact_id else None for s in suppressions} == {contact, None}
+    assert audits == 2  # one audit per new suppression, none for the redelivery
+    assert count(app, ProviderEventItem, processing_status="quarantined") == 3
+    assert count(app, ProviderServiceWindow) == 0 and count(app, ProviderInboundMessage) == 0  # nothing else applied
+    stopped = evaluate(client, operator, contact, "service_reply")
+    assert stopped["decision"] == "deny" and "suppressed" in [r["code"] for r in stopped["reasons"]]
+
+
+def test_wahook_08_a_disabled_or_no_longer_configured_connection_is_unmapped(
+    app: FastAPI, client: TestClient, org: Org
+) -> None:  # F154
+    configured = app.state.settings
+
+    def deliver(wamid: str) -> int:
+        accepted: int = post(client, envelope(change(messages=(message(wamid, sender=STRANGER),)))).json()["accepted"]
+        return accepted
+
+    with db(app) as session:
+        session.execute(text("UPDATE provider_connections SET enabled = false"))  # revoked
+        session.commit()
+    assert deliver("wamid.SYNREVOKE001") == 0
+    with db(app) as session:
+        session.execute(text("UPDATE provider_connections SET enabled = true"))
+        session.commit()
+    app.state.settings = configured.model_copy(update={"whatsapp_mode": "provider_test"})  # bound in contract_test
+    assert deliver("wamid.SYNREVOKE002") == 0
+    app.state.settings = configured.model_copy(update={"whatsapp_phone_number_id": "200000000000003"})  # re-pointed
+    assert deliver("wamid.SYNREVOKE003") == 0
+    app.state.settings = configured
+    assert deliver("wamid.SYNREVOKE004") == 1  # the same binding, enabled and configured, is accepted
+    with db(app) as session:
+        reasons = list(session.scalars(select(ProviderWebhookEnvelope.quarantine_reason).where(
+            ProviderWebhookEnvelope.parse_status == "quarantined")))  # fmt: skip
+        stored = list(session.scalars(select(ProviderEventItem.provider_message_id)))
+    assert reasons == ["webhook_unmapped"] * 3 and stored == ["wamid.SYNREVOKE004"]
+
+
+def test_wahook_05_a_real_storage_failure_stores_nothing_and_the_retry_is_accepted(
+    app: FastAPI, client: TestClient, org: Org
+) -> None:  # F155: the real receive path, not a stub
+    from sqlalchemy import URL, create_engine, event  # noqa: PLC0415
+    from sqlalchemy.orm import Session, sessionmaker  # noqa: PLC0415
+
+    body = envelope(change(messages=(message("wamid.SYN0000000031", sender=STRANGER),)))
+    real_factory = app.state.session_factory
+    down = create_engine(
+        URL.create("postgresql+psycopg", username="nobody", host="127.0.0.1", port=1, database="down_test"),
+        connect_args={"connect_timeout": 2},
+    )
+    try:
+        app.state.session_factory = sessionmaker(down)  # Postgres unreachable for the callback
+        refused = post(client, body)
+        assert refused.status_code == 503 and refused.json()["error"]["code"] == "storage_unavailable"
+
+        def failing_commit() -> Session:  # reachable, but the commit is lost (e.g. the backend is killed)
+            session: Session = real_factory()
+
+            def lose(_session: Session) -> None:
+                raise OperationalError("COMMIT", {}, Exception("server closed the connection unexpectedly"))
+
+            event.listen(session, "before_commit", lose)
+            return session
+
+        app.state.session_factory = failing_commit
+        refused = post(client, body)
+        assert refused.status_code == 503 and refused.json()["error"]["code"] == "storage_unavailable"
+    finally:
+        app.state.session_factory = real_factory
+        down.dispose()
+    assert (
+        count(app, ProviderWebhookEnvelope), count(app, ProviderEventItem), count(app, Job, job_type=inbox.JOB_TYPE)
+    ) == (0, 0, 0)  # fmt: skip
+    accepted = post(client, body)
+    assert (accepted.status_code, accepted.json()["accepted"]) == (200, 1)  # Meta's retry once storage is back
+    assert (count(app, ProviderWebhookEnvelope), count(app, ProviderEventItem)) == (1, 1)

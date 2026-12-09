@@ -321,6 +321,138 @@ def test_waad_07_non_json_error_body_is_still_typed() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        (200, json.dumps({"messaging_product": "other", "messages": [{"id": "wamid.SYNTHETIC00000001"}]}).encode()),
+        (200, json.dumps({"messages": [{"id": "wamid.SYNTHETIC00000001"}]}).encode()),  # no messaging_product
+    ],
+)
+def test_waad_07_a_mismatched_product_is_never_accepted(reply: tuple[int, bytes]) -> None:
+    result = transport(FakeGraph(reply)).send_template(intent(), RECIPIENT_RESOLVED, template())
+    assert (result.outcome, result.provider_message_id, result.error_class) == (
+        "indeterminate",
+        None,
+        "provider_uncertain",
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        (502, b""),
+        (504, b"<html>Gateway Timeout</html>"),
+        (502, b"<html>Bad Gateway</html>"),
+        (504, b""),
+        (500, b"{}"),  # a 5xx without a Graph error object
+        (503, b"Service Unavailable"),
+        (504, fixture("cloud_send_server_error.json")),  # a gateway status, whatever the body says
+    ],
+)
+def test_waad_05_07_a_gateway_or_unreadable_5xx_is_indeterminate_and_never_retriable(
+    reply: tuple[int, bytes],
+) -> None:
+    graph = FakeGraph(reply)
+    result = transport(graph).send_template(intent(), RECIPIENT_RESOLVED, template())
+    assert (result.outcome, result.error_class, result.retriable, result.provider_message_id) == (
+        "indeterminate",
+        "provider_uncertain",
+        False,
+        None,
+    )
+    assert result.provider_error_code is None and len(graph.calls) == 1
+
+
+def test_waad_05_an_unreadable_5xx_on_a_catalog_read_is_only_transient() -> None:
+    graph = FakeGraph((504, b"<html>Gateway Timeout</html>"))
+    with pytest.raises(wa.ProviderCallError) as excinfo:
+        transport(graph).list_templates()
+    assert excinfo.value.error_class == "provider_transient"  # a GET has no side effect to reconcile
+
+
+# --- health_check (P5.1.1: read-only and credential-safe) ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ((200, b'{"id": "200000000000002"}'), {"ok": True, "error_class": None}),
+        ((401, fixture("cloud_send_unauthorized.json")),
+         {"ok": False, "error_class": "provider_auth", "provider_error_code": "190"}),
+        ((403, fixture("cloud_send_bad_request.json")),
+         {"ok": False, "error_class": "provider_auth", "provider_error_code": "132001"}),
+        ((429, fixture("cloud_send_rate_limited.json")),
+         {"ok": False, "error_class": "provider_quota", "provider_error_code": "130429"}),
+        ((503, fixture("cloud_send_server_error.json")),
+         {"ok": False, "error_class": "provider_transient", "provider_error_code": "2"}),
+        ((504, b"<html>Gateway Timeout</html>"),
+         {"ok": False, "error_class": "provider_transient", "provider_error_code": None}),
+        (UpstreamUncertain(), {"ok": False, "error_class": "provider_transient", "reason": "outcome_unknown"}),
+        (UpstreamTransient("connect_timeout"),
+         {"ok": False, "error_class": "provider_transient", "reason": "connect_timeout"}),
+        (ResponseTooLarge(), {"ok": False, "error_class": "provider_transient", "reason": "response_too_large"}),
+        (EgressDenied(), {"ok": False, "error_class": "policy_denied", "reason": "egress_denied"}),
+    ],
+)  # fmt: skip
+def test_health_check_is_a_read_only_get_with_typed_credential_safe_results(
+    reply: tuple[int, bytes] | Exception,
+    expected: dict[str, Any],
+    json_logs: Callable[[], list[dict[str, Any]]],
+) -> None:
+    graph = FakeGraph(reply)
+    provider = make_settings(**PROVIDER_TEST)
+    checker = wa.build_transport(provider, connection(ProviderEnvironment.PROVIDER_TEST), lambda: NOW, http=graph)
+    result = checker.health_check()
+    assert result == expected
+    assert graph.calls == [
+        {"method": "GET", "url": "https://graph.facebook.com/v26.0/200000000000002", "body": None,
+         "query": {"fields": "id"}, "bearer": TOKEN},
+    ]  # fmt: skip
+    assert ("graph.facebook.com", "/v26.0/200000000000002") in wa.egress_policy(connection()).allowed
+    exposed = json.dumps(result) + json.dumps(json_logs(), default=str)
+    for secret in (TOKEN, "Synthetic fixture", "fbtrace", "SYNTHETICTRACE", "200000000000002"):
+        assert secret not in exposed, secret
+
+
+# --- P5.3: only templates whose placeholders this sender can fill are supported -----------------------------------
+
+
+def _template_page(**row: Any) -> bytes:
+    base: dict[str, Any] = {
+        "id": "300000000000003", "name": "operator_test_ping", "language": "en_US", "category": "UTILITY",
+        "status": "APPROVED", "components": [{"type": "BODY", "text": "Hello {{1}}, this is a test."}],
+    }  # fmt: skip
+    return json.dumps({"data": [base | row]}).encode()
+
+
+def test_positional_templates_are_supported_and_counted() -> None:
+    (parsed,), _cursor = wa.parse_templates(_template_page(), "100000000000001", NOW)
+    assert (parsed.supported, parsed.body_parameter_count) == (True, 1)
+    (explicit,), _cursor = wa.parse_templates(_template_page(parameter_format="POSITIONAL"), "100000000000001", NOW)
+    assert explicit.supported is True
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"parameter_format": "NAMED", "components": [{"type": "BODY", "text": "Hello {{first_name}}, test."}]},
+        {"components": [{"type": "BODY", "text": "Hello {{first_name}}, test."}]},  # named, format not reported
+        {"parameter_format": "NAMED", "components": [{"type": "BODY", "text": "No placeholders at all."}]},
+        {"components": [{"type": "BODY", "text": "Hello {{1}} and {{ school }}."}]},  # mixed
+        {"components": [{"type": "HEADER", "format": "TEXT", "text": "Hi {{name}}"},
+                        {"type": "BODY", "text": "Plain body."}]},
+        {"parameter_format": None, "components": [{"type": "BODY", "text": "Hello {{1}}."}]},  # unknown format
+    ],
+)  # fmt: skip
+def test_named_or_unknown_placeholder_formats_are_unsupported(row: dict[str, Any]) -> None:
+    (parsed,), _cursor = wa.parse_templates(_template_page(**row), "100000000000001", NOW)
+    assert parsed.supported is False
+    graph = FakeGraph()
+    with pytest.raises(wa.ProviderCallError, match="cannot fill safely"):
+        transport(graph).build_payload(intent(template_components=[]), RECIPIENT_RESOLVED, parsed)
+    assert graph.calls == []
+
+
 # --- WAAD-08 ------------------------------------------------------------------------------------------------------
 
 
@@ -406,6 +538,26 @@ PROVIDER_TEST = {
         (
             {**PROVIDER_TEST, "whatsapp_test_identity_confirmed_by": None},
             "HERMECIOUS_WHATSAPP_TEST_IDENTITY_CONFIRMED_BY",
+        ),
+        (
+            {**PROVIDER_TEST, "whatsapp_test_identity_confirmed_by": " "},
+            "HERMECIOUS_WHATSAPP_TEST_IDENTITY_CONFIRMED_BY",
+        ),
+        (
+            {**PROVIDER_TEST, "whatsapp_test_identity_confirmed_by": "x"},
+            "HERMECIOUS_WHATSAPP_TEST_IDENTITY_CONFIRMED_BY",
+        ),
+        (
+            {**PROVIDER_TEST, "whatsapp_test_identity_confirmed_at": None},
+            "HERMECIOUS_WHATSAPP_TEST_IDENTITY_CONFIRMED_AT",
+        ),
+        (  # naive: which instant was attested is ambiguous
+            {**PROVIDER_TEST, "whatsapp_test_identity_confirmed_at": datetime(2026, 1, 1)},  # noqa: DTZ001
+            "HERMECIOUS_WHATSAPP_TEST_IDENTITY_CONFIRMED_AT",
+        ),
+        (  # a future attestation never happened yet (relative to the wall clock, so far ahead on purpose)
+            {**PROVIDER_TEST, "whatsapp_test_identity_confirmed_at": datetime(2999, 1, 1, tzinfo=UTC)},
+            "HERMECIOUS_WHATSAPP_TEST_IDENTITY_CONFIRMED_AT",
         ),
         ({**PROVIDER_TEST, "whatsapp_access_token": None}, "HERMECIOUS_WHATSAPP_ACCESS_TOKEN"),
         (
