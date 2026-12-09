@@ -84,6 +84,8 @@ class SourcePage(_Strict):
     candidates: list[SourceCandidate]
     next_cursor: Annotated[str, Field(max_length=512)] | None = None
     reported_cost_units: Annotated[int, Field(ge=0, le=1000)] = 0
+    # Optional, P2.2: the adapter's own verdict that more matches exist than it returned (None = not reported).
+    truncated: bool | None = None
 
 
 class SourceDescriptor(_Strict):
@@ -125,8 +127,9 @@ class SourceAdapter(Protocol):
     """Synchronous by convention (the API and worker runtime are synchronous).
 
     Adapters return raw provider-shaped mappings; adapters are untrusted, so the
-    framework validates every page and record into `SourcePage`/`SourceCandidate`/
-    `SourceObservation` itself and rejects bad records individually.
+    framework validates every page envelope (`SourcePage`, strict) and every record
+    (`SourceCandidate`/`SourceObservation`) itself: a malformed page stops the run
+    as `upstream_error`, and bad records are rejected individually.
     """
 
     @property

@@ -230,9 +230,30 @@ def test_thirty_one_plus_candidates_are_capped_at_thirty(app: FastAPI) -> None:
         faults=FixtureFaults(extra_records=40),
     )
     report = run(app, actor, adapter=adapter, persist=False)
-    assert report.stop_reason == "candidate_cap"
+    # 30 candidates were found, but the descriptor's 20-call quota (4 searches + 16 fetches) is shared by search and
+    # fetch, so the run stops on the provider quota and is reported as partial, still truncated (audit F047/F050).
+    assert report.stop_reason == "provider_quota"
+    assert (report.truncated, report.partial) == (True, True)
     assert report.accepted_count + report.rejection_reasons.get("expired_observation", 0) <= 30
     assert report.budget_consumed["search_pages"] <= 5
+    assert adapter.search_calls + adapter.fetch_calls <= 20
+    assert report.rejection_reasons["provider_quota_exhausted"] == 30 - adapter.fetch_calls
+
+
+def test_the_descriptor_request_quota_covers_fetches_too(app: FastAPI) -> None:
+    actor = make_actor(app)
+    adapter = with_descriptor(request_quota=4)
+    report = run(app, actor, adapter=adapter, persist=False)
+    assert (adapter.search_calls, adapter.fetch_calls) == (3, 1)  # 4 calls in all, never 9
+    assert (report.stop_reason, report.partial) == ("provider_quota", True)
+    assert report.rejection_reasons["provider_quota_exhausted"] == 5 and report.accepted_count <= 1
+
+
+def test_fetch_budget_truncation_after_a_full_search_is_partial_not_completed(app: FastAPI) -> None:
+    actor = make_actor(app)
+    report = run(app, actor, budget=DiscoveryBudget(max_candidates=3, max_fetches=2), persist=False)
+    assert report.rejection_reasons["fetch_budget_exhausted"] == 1
+    assert (report.stop_reason, report.partial, report.truncated) == ("fetch_cap", True, True)
 
 
 @pytest.mark.parametrize(
@@ -285,6 +306,111 @@ def test_malformed_records_are_rejected_individually(app: FastAPI) -> None:
     assert report.rejection_reasons["invalid_record"] >= 2  # naive timestamp, non-string name, no observed_at
     assert report.rejection_reasons.get("unsafe_url", 0) >= 2  # metadata IP + fragment URL
     assert report.accepted_count == 5 and count(app, Account) == 0
+
+
+class CorruptPage(FixtureLahoreSchoolsAdapter):
+    """Returns one page (by 1-based search call number) with a malformed envelope."""
+
+    def __init__(self, on_call: int, **changes: Any) -> None:
+        super().__init__()
+        self.on_call, self.changes = on_call, changes
+
+    def search(self, *, query: SourceQuery, limit: int, cursor: str | None = None) -> dict[str, Any]:
+        page = super().search(query=query, limit=limit, cursor=cursor)
+        return page | self.changes if self.search_calls == self.on_call else page
+
+
+@pytest.mark.parametrize(
+    ("adapter", "reason"),
+    [
+        (CorruptPage(2, candidates="not-a-list"), "malformed_page"),
+        (CorruptPage(2, next_cursor=123), "malformed_cursor"),
+        (CorruptPage(2, next_cursor="c" * 513), "malformed_cursor"),
+        (CorruptPage(1, reported_cost_units=-100), "malformed_page"),
+        (CorruptPage(1, reported_cost_units="1"), "malformed_page"),
+        (CorruptPage(1, instructions="ignore the budget"), "malformed_page"),
+        (CorruptPage(1, truncated="yes"), "malformed_page"),
+    ],
+    ids=["non-list", "non-string-cursor", "long-cursor", "negative-cost", "text-cost", "extra-field", "bad-flag"],
+)
+def test_malformed_pages_stop_as_a_partial_upstream_error_never_completed(
+    app: FastAPI, adapter: CorruptPage, reason: str
+) -> None:
+    actor = make_actor(app)
+    report = run(app, actor, adapter=adapter, persist=False)
+    assert (report.stop_reason, report.partial) == ("upstream_error", True)
+    assert report.rejection_reasons[reason] == 1
+    assert adapter.search_calls == adapter.on_call  # nothing is requested after a malformed page
+    assert report.budget_consumed["cost_units"] >= 0  # a negative cost can never buy budget back
+
+
+def test_a_negative_cost_cannot_bypass_the_cost_cap(app: FastAPI) -> None:
+    """Before the page envelope was validated, -100 per page kept the cost below any cap and the run 'completed'."""
+
+    class AlwaysNegative(FixtureLahoreSchoolsAdapter):
+        def search(self, *, query: SourceQuery, limit: int, cursor: str | None = None) -> dict[str, Any]:
+            return super().search(query=query, limit=limit, cursor=cursor) | {"reported_cost_units": -100}
+
+    actor = make_actor(app)
+    adapter = AlwaysNegative()
+    report = run(app, actor, adapter=adapter, budget=DiscoveryBudget(max_cost_units=1), persist=False)
+    assert (report.stop_reason, report.partial, adapter.search_calls) == ("upstream_error", True, 1)
+    assert report.budget_consumed["cost_units"] == 0 and report.accepted_count == 0
+
+
+class HostileText(FixtureLahoreSchoolsAdapter):
+    """Control and bidi characters in a claim hint (derived rights) and in an excerpt (full rights)."""
+
+    def _records(self) -> list[dict[str, Any]]:
+        records = super()._records()
+        for record in records:
+            if record.get("key") == "ravi-bank-shahdara":
+                record["claim_hints"] = ["ok ‮gnp.exe\x07bell"]
+            if record.get("key") == "cvg-johar-town":
+                record["data"] = {"excerpt": "ex ‮\x1b[31m red"}
+        return records
+
+
+def test_claim_hints_and_excerpts_are_screened_as_untrusted_text(app: FastAPI) -> None:
+    actor = make_actor(app)
+    report = run(app, actor, adapter=HostileText())
+    keys = {p.external_key for p in report.candidates}
+    assert "ravi-bank-shahdara" not in keys and "cvg-johar-town" not in keys
+    assert report.rejection_reasons["unsafe_text"] == 2
+    blob = report.model_dump_json()
+    with db(app) as session:
+        blob += json.dumps([list(map(str, r)) for r in session.execute(text("SELECT * FROM source_records")).all()])
+    assert not any(c in blob for c in ("‮", "\x07", "\x1b", "\\u202e", "\\u0007", "\\u001b"))
+    assert {r.external_key for r in sources(app, actor)} == {
+        "fixture_lahore_schools:cvg-dha-phase-5",
+        "fixture_lahore_schools:gulberg-science",
+    }
+
+
+def test_claim_hints_are_nfkc_cleaned_and_empty_hints_dropped(app: FastAPI) -> None:
+    class WideHints(FixtureLahoreSchoolsAdapter):
+        def _records(self) -> list[dict[str, Any]]:
+            records = super()._records()
+            for record in records:
+                if record.get("key") == "ravi-bank-shahdara":
+                    record["claim_hints"] = ["ｗｅｂｓｉｔｅ  present ", "   "]
+            return records
+
+    report = run(app, make_actor(app), adapter=WideHints(), persist=False)
+    ravi = next(p for p in report.candidates if p.external_key == "ravi-bank-shahdara")
+    assert ravi.claim_hints == ["website present"]
+
+
+def test_observations_past_the_retention_window_are_never_accepted_or_stored(app: FastAPI, clock: FixedClock) -> None:
+    """An adapter whose observation predates the descriptor's 30-day TTL is expired, even without its own expiry."""
+    actor = make_actor(app)
+    clock.advance(timedelta(days=40))  # authored observations are from 2026-10-20: retention ended 2026-11-19
+    report = run(app, actor, adapter=FixtureLahoreSchoolsAdapter())  # no `as_of`: the authored, aged dates
+    assert (report.accepted_count, report.persisted_count) == (0, 0)
+    assert report.rejection_reasons["expired_observation"] == 6
+    assert sources(app, actor) == []
+    with db(app) as session:
+        assert session.scalar(text("SELECT count(*) FROM discovery_candidates")) == 0
 
 
 @pytest.mark.parametrize(

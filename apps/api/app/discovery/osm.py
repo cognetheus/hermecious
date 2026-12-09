@@ -8,6 +8,7 @@ or buying signals are inferred.
 """
 
 import json
+import math
 import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
@@ -121,6 +122,7 @@ def build_query(bbox: BBox, limit: int) -> str:
 
 
 _KEY = re.compile(r"(node|way|relation)/([1-9][0-9]{0,18})")
+_MAX_ELEMENT_ID = 10**19 - 1  # the most digits `_KEY` (and so `provenance_url`) accepts
 
 
 def provenance_url(source_key: str) -> str:
@@ -165,7 +167,7 @@ class OsmOverpassAdapter:
             raise AdapterUpstreamError(exc.reason) from None
         try:
             payload = json.loads(body)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):  # deeply nested JSON stays a typed upstream error
             raise AdapterUpstreamError("malformed_json") from None
         if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
             raise AdapterUpstreamError("malformed_response")
@@ -187,20 +189,22 @@ class OsmOverpassAdapter:
         if not isinstance(element, dict):
             return {"external_key": None}
         etype, eid = element.get("type"), element.get("id")
-        valid_id = type(eid) is int and eid > 0
-        key = f"{etype}/{eid}" if etype in _ELEMENT_TYPES and valid_id else None
+        valid_type = isinstance(etype, str) and etype in _ELEMENT_TYPES  # a list/dict type is never hashed
+        valid_id = type(eid) is int and 0 < eid <= _MAX_ELEMENT_ID  # a provenance URL can always be built
+        key = f"{etype}/{eid}" if valid_type and valid_id else None
         raw_tags = element.get("tags")
         tags: dict[str, Any] = raw_tags if isinstance(raw_tags, dict) else {}
         kept = {t: tags[t] for t in _ALLOWED_TAGS if isinstance(tags.get(t), str)}
-        lat, lon, precision = None, None, None
+        precision = None
         point = element if etype == "node" else element.get("center")
-        if isinstance(point, dict) and _is_number(point.get("lat")) and _is_number(point.get("lon")):
-            lat, lon = float(point["lat"]), float(point["lon"])
+        lat = _coordinate(point.get("lat")) if isinstance(point, dict) else None
+        lon = _coordinate(point.get("lon")) if isinstance(point, dict) else None
+        if lat is not None and lon is not None:
             precision = "point" if etype == "node" else "area_center"
             if not self.bbox.contains(lat, lon):
                 key = None  # outside the configured area: never silently re-home it
         else:
-            key = None  # unknown geometry: cannot show it is inside the configured area
+            key, lat, lon = None, None, None  # unknown geometry: cannot show it is inside the configured area
         url = provenance_url(key) if key else None
         if key:
             self._observations[key] = {
@@ -241,6 +245,17 @@ class OsmOverpassAdapter:
 
 def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _coordinate(value: Any) -> float | None:
+    """A finite float, or None: huge integers, NaN and infinities are unusable geometry, never a crash."""
+    if not _is_number(value):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _parse_time(value: Any) -> datetime | None:

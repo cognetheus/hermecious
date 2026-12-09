@@ -53,7 +53,7 @@
   - `accepted`: a valid `wamid`.
   - `definitive_rejected`: typed `provider_auth`, `provider_quota`, `provider_transient` or `provider_bad_request`, with a retry class. Only the numeric code is kept; the provider's message text never is.
   - `indeterminate`: a reset or timeout after the write, or a malformed or oversized 2xx. Never resent.
-- **Egress:** the existing `PinnedHttpsClient` (ADR-013) gains `request_json`. It sends a Bearer header and JSON, returns the status for typed mapping, raises `UpstreamUncertain` once bytes may have been written, and is limited to three exact Graph paths per connection: messages, message_templates, and the phone-number resource for the health check.
+- **Egress:** the existing `PinnedHttpsClient` (ADR-013) gains `request_json`. It sends a Bearer header and JSON, returns the status for typed mapping, raises `UpstreamUncertain` once bytes may have been written, and is limited to three exact Graph paths per connection: messages, message_templates, and the phone-number resource for the health check. Its 15 s timeout is one total deadline for the whole request, not a per-recv timeout; passing it after the write is also `UpstreamUncertain` (fact recorded 2026-12-09, audit G07).
 - **No second HTTP client** and no new runtime dependency.
 - **No dispatch in P5.1.** No route, job type or campaign path imports the transport. P5.3 adds exactly one guarded operator test caller.
 

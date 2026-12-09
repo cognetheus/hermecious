@@ -33,9 +33,9 @@ Adapters return raw mappings, and the framework validates them into:
 | DTO | Key rules |
 |---|---|
 | `SourceQuery` | city and vertical required; `area` optional; ≤5 keywords of ≤40 characters (`[\w .'-]`). Raw executable queries are impossible |
-| `SourceCandidate` | provider, provider-scoped `external_key` (`[A-Za-z0-9._:/-]`, required to be accepted), name, city, vertical, locality, optional URL, **timezone-aware** `observed_at`, ≤5 `claim_hints` (**unverified, never facts, never instructions**). P2.2 optional fields: `name_local`, finite `latitude`/`longitude`, `location_precision` (`point` or `area_center`, a representative point and not an address), `upstream_timestamp`, `attribution`. Extra fields rejected. Text is NFKC-cleaned; control and bidi characters are rejected (`unsafe_text`) |
-| `SourceObservation` | provider, key, observed/expires (aware), optional URL, `permitted_storage_class`, `rights_policy_version`, `data` |
-| `SourcePage` | candidates, opaque `next_cursor` (≤512 characters), `reported_cost_units` |
+| `SourceCandidate` | provider, provider-scoped `external_key` (`[A-Za-z0-9._:/-]`, required to be accepted), name, city, vertical, locality, optional URL, **timezone-aware** `observed_at`, ≤5 `claim_hints` (**unverified, never facts, never instructions**). P2.2 optional fields: `name_local`, finite `latitude`/`longitude`, `location_precision` (`point` or `area_center`, a representative point and not an address), `upstream_timestamp`, `attribution`. Extra fields rejected. Text (name, local name, locality and each claim hint) is NFKC-cleaned; control and bidi characters reject the record (`unsafe_text`); empty hints are dropped |
+| `SourceObservation` | provider, key, observed/expires (aware), optional URL, `permitted_storage_class`, `rights_policy_version`, `data`. A `full_allowed` excerpt with control or bidi characters rejects the observation (`unsafe_text`) |
+| `SourcePage` | candidates, opaque `next_cursor` (≤512 characters), `reported_cost_units` (integer 0–1000; a page without it costs 1), optional `truncated` (the adapter's own verdict that more matches exist). The envelope is validated strictly (extra keys refused); records are then validated one by one |
 
 ## Descriptor policy (`registry.py`)
 
@@ -45,8 +45,8 @@ Adapters return raw mappings, and the framework validates them into:
 | `terms_reference`, `rights_policy_version`, `last_reviewed_at` | **all required**; missing means `provider_unreviewed` |
 | `enabled`, `environments` | default deny; the fixture is enabled in development and test only |
 | `permitted_operations` | `search`, `fetch`, `store_metadata`, `store_derived`, `store_full`; each is checked |
-| `max_storage_class`, `retention_ttl` | storage ceiling; provenance `expires_at` is clamped to `observed_at + retention_ttl` |
-| `request_quota`, `result_limit`, `page_size` | provider ceilings, applied alongside the run budget |
+| `max_storage_class`, `retention_ttl` | storage ceiling; provenance `expires_at` is clamped to `observed_at + retention_ttl`, and an observation already past `observed_at + retention_ttl` is rejected (`expired_observation`) |
+| `request_quota`, `result_limit`, `page_size` | provider ceilings, applied alongside the run budget. Every search call (retries included) and every remote fetch counts against `request_quota`; a fetch that would exceed it is refused (`provider_quota_exhausted`, stop `provider_quota`). Fetches served from the search capture cost no call |
 | `allowed_hostnames`, `allow_http` | URL provenance must use these hosts (the P1.2 URL screen also applies) |
 | `requires_credentials` | refused in P2.1 |
 | `supported_cities`, `supported_verticals` | other queries are refused (`unsupported_query`) rather than answered with "nearby" data |
@@ -60,6 +60,10 @@ The refusal codes are `unknown_provider`, `provider_disabled`, `provider_unrevie
 | Situation | Handling (reason code) |
 |---|---|
 | Page larger than requested | truncated deterministically (`page_oversized`) |
+| Page envelope malformed (not a mapping, `candidates` not a list, extra key, bad `reported_cost_units` or `truncated`) | stop as a partial `upstream_error` (`malformed_page`); that page's records are not used |
+| Cursor not a string or longer than 512 characters | stop as a partial `upstream_error` (`malformed_cursor`) |
+| Search plus remote fetch calls reach `request_quota` | remaining records skipped (`provider_quota_exhausted`), stop `provider_quota` |
+| Text with control or bidi characters (including claim hints and a `full_allowed` excerpt) | `unsafe_text` |
 | Repeated cursor | stop (`cursor_cycle`) |
 | Repeated key in one run | rejected (`duplicate_key`) |
 | Schema problem, naive time, wrong type | rejected (`invalid_record`) |
@@ -71,7 +75,7 @@ The refusal codes are `unknown_provider`, `provider_disabled`, `provider_unrevie
 | Fetch timeout | that record is skipped (`fetch_timeout`), and the run continues |
 | Observation inconsistent | `observation_mismatch`, `rights_version_mismatch`, `invalid_observation` |
 | Storage class above the descriptor ceiling or unlicensed | `rights_denied` (nothing stored) |
-| Observation already expired | `expired_observation` |
+| Observation already expired, by its own `expires_at` or by the descriptor's `retention_ttl` | `expired_observation` |
 | No source URL | previewed, but **not persisted** (`not_persisted_missing_url`); a URL is never invented |
 
 **Stop reasons:** `completed`, `candidate_cap`, `page_cap`, `fetch_cap`, `time_cap`, `cost_cap`, `rate_limited`, `timeout`, `cursor_cycle`, `provider_quota`, plus, from P2.2, `unavailable`, `response_too_large`, `upstream_error` and `policy_revoked`.
@@ -84,8 +88,8 @@ The refusal codes are `unknown_provider`, `provider_disabled`, `provider_unrevie
 - Oversized responses and permanent upstream errors stop without retry.
 
 **Report fields**
-- `truncated`: the provider had more matches than the run took.
-- `partial`: the run was stopped early by a budget, error or policy change.
+- `truncated`: the provider had more matches than the run took. When a page carries the adapter's own `truncated` flag (OSM asks for 31 to know), that flag decides; otherwise filling the candidate cap is taken as truncation. Exactly 30 OSM matches are therefore not truncated.
+- `partial`: the run was stopped early by a budget, error or policy change. Listings dropped by the fetch, time or quota budget after a full search also make the run partial (stop `fetch_cap`, `time_cap` or `provider_quota`), never `completed`.
 
 **Refusals and staging**
 - A refusal writes a `discovery.source_denied` log line and a `discovery.run_refused` audit.
@@ -101,7 +105,7 @@ The refusal codes are `unknown_provider`, `provider_disabled`, `provider_unrevie
 
 Raw provider text (for example `raw_page_text`) and free-form `notes` are never copied into reports, logs, the DB or audits.
 
-**Persistence** goes through the P1.2 `add_source_record` with provider `fixture_lahore_schools`, key `fixture_lahore_schools:<key>`, inside the actor's organization. A replay finds existing rows (`already_recorded_count`) and never duplicates them. Another organization running the same fixture gets its own rows. **No accounts, facts, contacts or merges are created**; identity resolution is P2.3, and review is P2.4.
+**Persistence** goes through the P1.2 `add_source_record` with provider `fixture_lahore_schools`, key `fixture_lahore_schools:<key>`, inside the actor's organization. A replay finds existing rows (`already_recorded_count`) and never duplicates them. Persisting runs for the same organization and provider are serialized by a transaction-scoped advisory lock, so concurrent runs never race on the existence check (each listing is recorded once, and no run's earlier writes are lost to a unique-key conflict). Another organization running the same fixture gets its own rows. **No accounts, facts, contacts or merges are created**; identity resolution is P2.3, and review is P2.4.
 
 **Report** (`DiscoveryFixtureReport`) contains `run_id`, `correlation_id`, the synthetic label, contract and adapter versions, the rights policy version, the query, `stop_reason`, examined, accepted, rejected, persisted and already-recorded counts, budget limits and consumption, rejection reason counts, and rights-filtered `unverified` previews. An audit row `discovery.fixture_run` (`target_type = discovery_run`) stores the counts.
 
@@ -113,7 +117,7 @@ Raw provider text (for example `raw_page_text`) and free-form `notes` are never 
 - **Fields:** the permitted listing fields, `rights_policy_version`, `attribution`, `observed_at`, `upstream_timestamp`, `expires_at`, `revision` and `payload_digest`.
 - **Provenance:** an organization-scoped FK to `source_records` and/or `source_imports`; at least one is required.
 - **Replays and revisions:**
-  - An identical replay is a no-op.
+  - An identical replay creates no revision and no audit. If it carries a newer observation, it renews the rights window (`observed_at`, `upstream_timestamp`, `rights_policy_version`, `attribution`, `expires_at`, and the source record's `observed_at`/`expires_at`/rights version); an older observation changes nothing.
   - A content change bumps `revision` and writes a `discovery.candidate_revised` audit.
   - Concurrent replays are safe.
 
@@ -164,11 +168,11 @@ The fixture refuses outside `development`/`test`. The live provider refuses with
 
 **Requests and responses**
 - No redirects, proxies, cookies or credentials.
-- Bounded time and bytes.
+- Bounded bytes, and bounded time: `timeout_seconds` is one total deadline per request (connect, TLS, write, headers and body), not a per-recv timeout.
 - 429/503 responses become typed transient errors carrying a bounded Retry-After.
 
 **Who may use it**
-- Within `app/discovery`, only `osm.py` and `cli.py` may import it (static test).
+- Within `app/discovery`, only `osm.py` may import it (static test); the CLI and worker build it through `osm.adapter_from_settings`.
 - Every discovery test runs under a socket egress guard.
 
 ## Adding another provider

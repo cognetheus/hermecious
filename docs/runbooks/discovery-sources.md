@@ -18,7 +18,7 @@ The owner can import a list their organization already holds, such as a director
    - `city` must be `Lahore`.
    - `external_key` is optional. Without it, a key is derived from the row.
    - Limits: ≤500 rows and ≤256 KB.
-   - Cells that start with `= + - @ |` are refused, so they can never run as formulas later.
+   - Cells that start with `= + - @ |` are refused, so they can never run as formulas later. Full-width and small-form look-alikes (`＝ ﹦ ＋ － ＠ ｜`) are refused too: the check runs again after Unicode (NFKC) normalization.
 
 2. **Post it as the owner.** In the browser session, call:
 
@@ -32,6 +32,14 @@ The owner can import a list their organization already holds, such as a director
    - Re-posting the same file returns `replayed: true` and changes nothing.
 
 4. **Review the rows (owner or operator).** Open **Discovery → New run**, choose **Operator CSV seed import**, and pick the import. The run fetches nothing: it lists up to 30 of that import's unreviewed rows, runs identity matching, and lets a reviewer admit, attach, reject or defer each one, exactly like any other run (ADR-025). Each row keeps its `source_reference` in its attribution. Rows are user-provided and are never shown as verified.
+
+### CSV seed policy review (yearly, owner)
+
+The CSV source's rights review is a **code constant**, not a setting: `seed_import.DESCRIPTOR` in `apps/api/app/discovery/seed_import.py` records `last_reviewed_at = 2026-10-23T00:00:00Z` and `reviewed_by = hermecious-p2.2-policy`, valid for 365 days.
+
+- **The current review lapses at 2027-10-23T00:00:00Z.** From then on, in every environment, CSV imports, seed review runs and admission of already-staged seed rows are refused with `rights_review_expired`, and the source drops out of **Discovery → New run**.
+- **Early warning:** the unit test `tests/unit/test_discovery_review_dates.py` reads the real clock and fails from 2027-09-23 (30 days before the lapse), so CI goes red before users are affected.
+- **Renewal:** the owner re-reads the per-import declaration policy (ADR-013 §7), then a code change records the new `last_reviewed_at` and `reviewed_by` in the descriptor and this section, followed by a deploy. Do not move the date without that review. Making the review date a setting, as OSM's is, would be an owner decision.
 
 ## Live source: OpenStreetMap via Overpass (owner opt-in only)
 
@@ -87,7 +95,7 @@ This is **off by default**. Each step is the owner's decision.
 |---|---|
 | `live providers need --confirm-live` | Safety flag missing |
 | `provider_disabled` | OSM is not enabled or not fully configured |
-| `provider_unreviewed` / `rights_review_expired` | The review is missing or older than 365 days. Review again |
+| `provider_unreviewed` / `rights_review_expired` | The review is missing or older than 365 days. Review again: for OSM, update `HERMECIOUS_OSM_REVIEWED_BY`/`_AT`; for the CSV source, see "CSV seed policy review" above (a code change) |
 | Settings error naming `HERMECIOUS_OSM_*` | Activation is incomplete or invalid (endpoint not allowlisted, box too big or implausible, naive timestamp) |
 | `stop_reason: rate_limited` / `unavailable` | The endpoint pushed back. Wait (Retry-After is honoured); do not loop |
 | `stop_reason: policy_revoked` | The provider was disabled during the run. Nothing further was stored |
@@ -98,6 +106,6 @@ This is **off by default**. Each step is the owner's decision.
 
 ## Rollback
 
-- **Stop OSM:** stop passing the `HERMECIOUS_OSM_*` variables; runs then fail closed before any request.
+- **Stop OSM:** stop passing the `HERMECIOUS_OSM_*` variables; runs then fail closed before any request. Settings are read from the process environment, so if they were set on the long-running API or worker, restart both. A run already in flight keeps the descriptor it started with and ends within its 60 s budget (or when the worker stops).
 - **Keep the data:** stored candidates and provenance are organization-scoped and attributed; keep them for review.
 - **Remove data only deliberately:** delete only after reviewing ODbL obligations, and never by downgrading migrations on a database you care about.

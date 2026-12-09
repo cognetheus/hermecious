@@ -89,6 +89,8 @@ def _cell(value: str, name: str, max_length: int, *, required: bool) -> str | No
         cleaned = policy.clean_text(value, name, max_length, required=required)
     except policy.PolicyViolation:
         raise ValueError("invalid_text") from None
+    if cleaned.startswith(_FORMULA_PREFIXES):  # NFKC folds full-width/small forms (＝ ﹦ ＋ ＠ ｜) into ASCII prefixes
+        raise ValueError("formula_like")
     return cleaned or None
 
 
