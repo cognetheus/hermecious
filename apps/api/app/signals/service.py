@@ -2,17 +2,20 @@
 
 Inputs are the account's **current** P1.4 facts (any verification status;
 the rubric decides what may count) plus the number of reviewed P2.3 links.
-Generation is idempotent per input digest, so a concurrent or replayed
-request returns the same immutable snapshot. Reads compare the latest
-snapshot with today's digest and flag `needs_reassessment` when facts were
-added, corrected or rejected, or their source rights expired.
+Each fact carries its source's current rights (a withdrawn or narrowed
+descriptor makes it `revoked`) and whether its listing link is under P2.3
+reallocation review (`held`). Generation is serialised per account and
+compares only with the newest snapshot: identical evidence replays that
+snapshot, anything else appends a new one. Reads compare the newest snapshot
+with today's digest and flag `needs_reassessment` when facts were added,
+corrected or rejected, or their source rights expired or were withdrawn.
 """
 
 import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import and_, exists, func, select
 from sqlalchemy.orm import Session, aliased
 
 from app.accounts import management
@@ -22,7 +25,10 @@ from app.auth.dependencies import Capability
 from app.auth.service import Actor
 from app.core.clock import Clock
 from app.core.errors import Conflict, NotFound
-from app.resolution.models import CandidateAccountLink
+from app.discovery import osm, registry
+from app.discovery.models import DiscoveryCandidate
+from app.research import service as research_service
+from app.resolution.models import CandidateAccountLink, IdentitySuggestion
 from app.signals import rubric
 from app.signals.models import SchoolSignalSnapshot
 
@@ -44,7 +50,47 @@ def _earliest(*moments: datetime | None) -> datetime | None:
     return min(present) if present else None
 
 
-def evidence(db: Session, org: uuid.UUID, account_id: uuid.UUID) -> tuple[list[rubric.EvidenceFact], int]:
+def attribution(provider: str) -> str | None:
+    """Credit text a provider's licence requires next to its data (e.g. OpenStreetMap's ODbL notice)."""
+    if provider == osm.PROVIDER:
+        return osm.ATTRIBUTION
+    descriptor = registry.DESCRIPTORS.get(provider)
+    return descriptor.attribution if descriptor else None
+
+
+def evidence_fact(
+    fact: AccountFact, source: SourceRecord | None, now: datetime, environment: str, held: bool = False
+) -> rubric.EvidenceFact:
+    """One fact as the rubric sees it, with its source's rights judged now (shared by briefs and evaluation)."""
+    return rubric.EvidenceFact(
+        fact_id=str(fact.id), claim_type=fact.claim_type, value=fact.typed_value_json,
+        verification_status=fact.verification_status, observed_at=fact.observed_at,
+        source_id=str(source.id) if source else None, source_url=source.source_url if source else None,
+        storage_class=source.permitted_storage_class if source else None,
+        source_expires_at=_earliest(fact.expires_at, source.expires_at if source else None),
+        attribution=attribution(source.provider) if source else None,
+        rights_refusal=research_service.rights_refusal(source, environment, now) if source else None, held=held,
+    )  # fmt: skip
+
+
+def _held_sources(db: Session, org: uuid.UUID, account_id: uuid.UUID) -> list[tuple[uuid.UUID, datetime]]:
+    """(source, linked_at) of listings still linked to this account whose link is in P2.3 reallocation review."""
+    rows = db.execute(
+        select(DiscoveryCandidate.source_record_id, CandidateAccountLink.linked_at)
+        .join(CandidateAccountLink, and_(CandidateAccountLink.organization_id == org,
+                                         CandidateAccountLink.candidate_id == DiscoveryCandidate.id))
+        .join(IdentitySuggestion, and_(IdentitySuggestion.organization_id == org,
+                                       IdentitySuggestion.id == CandidateAccountLink.suggestion_id))
+        .where(DiscoveryCandidate.organization_id == org, CandidateAccountLink.account_id == account_id,
+               CandidateAccountLink.unlinked_at.is_(None), IdentitySuggestion.status == "reallocation_review",
+               DiscoveryCandidate.source_record_id.is_not(None))
+    ).all()  # fmt: skip
+    return [(source_id, linked_at) for source_id, linked_at in rows if source_id is not None]
+
+
+def evidence(
+    db: Session, org: uuid.UUID, account_id: uuid.UUID, now: datetime
+) -> tuple[list[rubric.EvidenceFact], int]:
     successor = aliased(AccountFact)
     rows = db.execute(
         select(AccountFact, SourceRecord)
@@ -54,14 +100,11 @@ def evidence(db: Session, org: uuid.UUID, account_id: uuid.UUID) -> tuple[list[r
             ~exists().where(successor.organization_id == org, successor.supersedes_fact_id == AccountFact.id),
         )
     ).all()  # fmt: skip
+    environment = research_service.deployment_environment()
+    held = _held_sources(db, org, account_id)  # the facts P2.3 holds on undo: from that source, after linking
     facts = [
-        rubric.EvidenceFact(
-            fact_id=str(fact.id), claim_type=fact.claim_type, value=fact.typed_value_json,
-            verification_status=fact.verification_status, observed_at=fact.observed_at,
-            source_id=str(source.id) if source else None, source_url=source.source_url if source else None,
-            storage_class=source.permitted_storage_class if source else None,
-            source_expires_at=_earliest(fact.expires_at, source.expires_at if source else None),
-        )
+        evidence_fact(fact, source, now, environment, held=any(
+            fact.source_record_id == source_id and fact.created_at >= linked_at for source_id, linked_at in held))
         for fact, source in rows
     ]  # fmt: skip
     links = int(
@@ -82,11 +125,11 @@ def generate(db: Session, *, actor: Actor, clock: Clock, account_id: uuid.UUID) 
     account = _account(db, org, account_id)
     if account.status == AccountStatus.EXCLUDED:
         raise Conflict("archived accounts are not assessed")
-    now = clock.now()
     # Serialise generation per account, then compare with the *newest* brief only: evidence that changes and then
     # changes back (A -> B -> A) must produce a new current brief, not resurrect an older one behind B.
     db.scalar(select(Account.id).where(Account.organization_id == org, Account.id == account_id).with_for_update())
-    facts, links = evidence(db, org, account_id)
+    now = clock.now()  # read under the lock, so a later brief never carries an earlier time than the one before it
+    facts, links = evidence(db, org, account_id, now)
     digest, inputs = rubric.input_digest(facts, now, links)
     head = newest(db, org, account_id, digest)
     if head is not None and (head.rubric_version, head.input_digest) == (rubric.RUBRIC_VERSION, digest):
@@ -145,7 +188,8 @@ def _citations(db: Session, org: uuid.UUID, snapshot: SchoolSignalSnapshot, now:
     ).all()  # fmt: skip
     out: dict[str, Any] = {}
     for fact, source, superseded in rows:
-        expired = bool(source and source.expires_at and source.expires_at <= now)
+        lapses_at = _earliest(fact.expires_at, source.expires_at if source else None)  # as the rubric judges it
+        expired = bool(source and lapses_at and lapses_at <= now)
         out[str(fact.id)] = {
             "claim_type": fact.claim_type, "verification_status": fact.verification_status,
             "observed_at": fact.observed_at.isoformat(), "superseded": bool(superseded),
@@ -154,6 +198,7 @@ def _citations(db: Session, org: uuid.UUID, snapshot: SchoolSignalSnapshot, now:
                 "provider": source.provider, "source_url": source.source_url,
                 "storage_class": source.permitted_storage_class, "rights_policy_version": source.rights_policy_version,
                 "expires_at": source.expires_at.isoformat() if source.expires_at else None, "expired": expired,
+                "attribution": attribution(source.provider),
             },
         }  # fmt: skip
     return out
@@ -183,7 +228,7 @@ def latest(db: Session, org: uuid.UUID, account_id: uuid.UUID, now: datetime) ->
             .limit(20)
         )
     )
-    facts, links = evidence(db, org, account_id)
+    facts, links = evidence(db, org, account_id, now)
     current_digest, _ = rubric.input_digest(facts, now, links)
     head = newest(db, org, account_id, current_digest)
     return {

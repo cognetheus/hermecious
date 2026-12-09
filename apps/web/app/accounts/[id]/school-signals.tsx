@@ -4,7 +4,7 @@ import { safeHttpsUrl } from "../../../lib/discovery";
 import { type Citation, KEY_LABELS, type Signal, type SignalsResponse, STATE_LABELS } from "../../../lib/signals";
 import GenerateBrief from "./school-signals-actions";
 
-function CitationItem({ id, citation }: { id: string; citation: Citation | undefined }) {
+export function CitationItem({ id, citation }: { id: string; citation: Citation | undefined }) {
   if (!citation) return <li>fact {id}</li>;
   const link = safeHttpsUrl(citation.source?.source_url ?? null);
   return (
@@ -24,6 +24,7 @@ function CitationItem({ id, citation }: { id: string; citation: Citation | undef
             </>
           ) : null}
           {citation.source.expired ? " (source rights expired)" : ""}
+          {citation.source.attribution ? <span className="attribution"> ({citation.source.attribution})</span> : null}
         </>
       ) : null}
     </li>

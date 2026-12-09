@@ -36,7 +36,7 @@ Items are rights-safe summaries: claim type and value, or the statement, plus ci
 - **Allowed verdicts:** `supported`, `unsupported`, `contradicted`, `stale` or `unverifiable`.
 - **Who:** owners and operators only, with CSRF and a version check.
 - **History:** append-only revisions with reviewer id and reason.
-- **When `supported` is refused (409):** if the cited evidence is not currently usable (expired, metadata-only, superseded) or is contradicted.
+- **When `supported` is refused (409):** if the cited evidence is not currently usable (expired, metadata-only, superseded, or `revoked` because the source's provider rights were withdrawn or narrowed, as in ADR-017's proposed amendment) or is contradicted. Finalization re-checks the same way, so an item judged `supported` whose rights are withdrawn later leaves the numerator.
 
 ### 5. Metric
 

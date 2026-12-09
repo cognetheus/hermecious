@@ -14,6 +14,7 @@ withholds excerpts whose rights have lapsed.
 """
 
 import hashlib
+import os
 import time
 import uuid
 from collections.abc import Callable
@@ -36,7 +37,7 @@ from app.auth.service import Actor
 from app.core.clock import Clock
 from app.core.errors import Conflict, InvalidRequest, NotFound
 from app.discovery import registry
-from app.discovery.contracts import Operation
+from app.discovery.contracts import STORE_OPERATION, Operation, SourceDescriptor
 from app.discovery.models import DiscoveryCandidate
 from app.jobs import registry as job_registry
 from app.jobs import service as job_service
@@ -116,7 +117,50 @@ def ineligibility(source: SourceRecord, environment: str, now: datetime) -> str 
         return exc.reason
     if source.rights_policy_version != descriptor.rights_policy_version:
         return "rights_version_mismatch"
+    return _store_refusal(descriptor, source.permitted_storage_class)
+
+
+def _store_refusal(descriptor: SourceDescriptor, storage_class: str) -> str | None:
+    """The descriptor must still license keeping this source's storage class (it may have been narrowed since)."""
+    if not registry.storage_allowed(descriptor, storage_class):
+        return "storage_class_not_licensed"
+    try:
+        registry.require_operation(descriptor, STORE_OPERATION[storage_class])
+    except registry.SourcePolicyError as exc:
+        return exc.reason
     return None
+
+
+def deployment_environment() -> str:
+    """The running environment, for read paths that get no request settings (briefs, evaluation).
+
+    `Settings.environment` is read from the same variable and validated at startup; unset gives "", which every
+    descriptor refuses (fail closed).
+    """
+    return os.environ.get("HERMECIOUS_ENV", "")
+
+
+def rights_refusal(source: SourceRecord, environment: str, now: datetime) -> str | None:
+    """Why evidence already taken from this source may no longer be used or shown (None = still permitted).
+
+    Expiry is judged separately (as `stale`). This checks the provider allowlist and storage class, and for a
+    provider with a reviewed descriptor: enabled here, the same rights-policy version, and the storage class still
+    licensed. Providers without a descriptor (manual entry, first-party websites) are governed by the allowlist.
+    """
+    try:
+        policy.check_storage(source.provider, source.permitted_storage_class, None, source.external_key)
+    except policy.RightsViolation:
+        return "source_rights_not_permitted"
+    descriptor = registry.DESCRIPTORS.get(source.provider)
+    if descriptor is None:
+        return None
+    try:
+        registry.check_descriptor(descriptor, environment, now=now)
+    except registry.SourcePolicyError as exc:
+        return exc.reason
+    if source.rights_policy_version != descriptor.rights_policy_version:
+        return "rights_version_mismatch"
+    return _store_refusal(descriptor, source.permitted_storage_class)
 
 
 # --- create / cancel -----------------------------------------------------------------------------------------
@@ -284,7 +328,8 @@ def _execute(db: Session, ctx: job_registry.JobContext, run_id: uuid.UUID) -> di
     associated = associated_sources(db, org, run.account_id)
     started = MONOTONIC()
     chars_left = budget.max_chars
-    claims_left = budget.max_claims
+    # The claim budget is per run, not per attempt: a retry after a crash counts what earlier attempts stored.
+    claims_left = max(budget.max_claims - _proposed(db, org, run_id), 0)
     failures: list[str] = []
     abstained: dict[str, int] = {}
     processed = 0
@@ -297,6 +342,9 @@ def _execute(db: Session, ctx: job_registry.JobContext, run_id: uuid.UUID) -> di
             break
         if MONOTONIC() - started >= JOB_SECONDS:
             stopped = "job_time_budget"
+            break
+        if chars_left <= 0:  # the run's text budget is spent: stop honestly rather than fail the next source
+            stopped = "char_budget"
             break
         sid = uuid.UUID(source_id)
         source = db.scalar(select(SourceRecord).where(SourceRecord.organization_id == org, SourceRecord.id == sid))
@@ -352,7 +400,7 @@ def _execute(db: Session, ctx: job_registry.JobContext, run_id: uuid.UUID) -> di
     else:
         status, partial = "completed", None
     return _finish(
-        run, status, now, sources_processed=processed, sources_failed=len(failures), claims_proposed=min(proposed, 25),
+        run, status, now, sources_processed=processed, sources_failed=len(failures), claims_proposed=proposed,
         claims_abstained=sum(abstained.values()), partial_reason=partial,
         error_code=failures[0] if status == "failed" else None,
         usage_json={"seconds": round(MONOTONIC() - started, 3), "chars": budget.max_chars - chars_left,

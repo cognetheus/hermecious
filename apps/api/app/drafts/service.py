@@ -97,7 +97,7 @@ def blockers(
 
 def _context(db: Session, campaign: Campaign, account: Account, now: datetime) -> dict[str, Any]:
     org = campaign.organization_id
-    facts, links = signal_service.evidence(db, org, account.id)
+    facts, links = signal_service.evidence(db, org, account.id, now)
     usable = {f.fact_id for f in facts if signal_rubric.eligibility(f, now) == "usable"}
     revision = db.get(OfferRevision, campaign.offer_revision_id)
     claims = []
@@ -398,7 +398,7 @@ def view(db: Session, draft: Draft, now: datetime, environment: str) -> dict[str
         reasons.append("draft_assessment_superseded")
     if draft.offer_revision_id != campaign.offer_revision_id:
         reasons.append("draft_offer_changed")
-    facts, _ = signal_service.evidence(db, org, draft.account_id)
+    facts, _ = signal_service.evidence(db, org, draft.account_id, now)
     current = {f.fact_id: f for f in facts}
     for fact_id in draft.fact_ids:
         fact = current.get(fact_id)

@@ -34,6 +34,7 @@ Each claim carries:
 | Reason | Meaning |
 |---|---|
 | `partial_reason: job_time_budget` | The run's time budget ran out before every source was processed |
+| `partial_reason: char_budget` | The run's normalized-character budget was spent; later sources were not fetched |
 | `partial_reason` holding a fetch error (`rate_limited`, `unavailable`) | Some sources failed while others were processed |
 | `error_code` holding a fetch error | Every source failed |
 | `skipped` (per source) | A rights refusal; the run itself can still be `completed` |
@@ -46,5 +47,5 @@ Each claim carries:
 | Body size | 2 MiB per source |
 | Normalized text | 60 000 characters per run |
 | Time | 30 s per source, 60 s per run |
-| Claims | 25 per run |
+| Claims | 25 per run (`budget.max_claims`), counted across retries of the run. Per run, not per account: see ADR-016's proposed amendment |
 | Excerpt length | 1 000 characters |

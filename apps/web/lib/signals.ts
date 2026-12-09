@@ -21,7 +21,14 @@ export type Citation = {
   observed_at: string;
   superseded: boolean;
   has_excerpt: boolean;
-  source: { provider: string; source_url: string; storage_class: string; expires_at: string | null; expired: boolean } | null;
+  source: {
+    provider: string;
+    source_url: string;
+    storage_class: string;
+    expires_at: string | null;
+    expired: boolean;
+    attribution?: string | null;
+  } | null;
 };
 
 export type Snapshot = {

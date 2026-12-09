@@ -1,6 +1,7 @@
 """P3.2 SCHOOL-01..07 (pure rubric): 20 synthetic evidence cases across 10 fictional schools."""
 
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -242,3 +243,23 @@ def test_brief_is_deterministic_and_never_ranks() -> None:
     assert rubric.evaluate(facts, NOW) == rubric.evaluate(list(reversed(facts)), NOW)
     flat = str(rubric.evaluate(facts, NOW))
     assert not re.search(r"(?i)\b(priority|score|rank|customer_fit|need_evidence|delivery_fit)\b", flat)
+
+
+def test_withdrawn_source_rights_never_certify_and_force_reassessment() -> None:
+    notice = admissions()
+    revoked = replace(notice, rights_refusal="provider_disabled")
+    assert (rubric.eligibility(notice, NOW), rubric.eligibility(revoked, NOW)) == ("usable", "revoked")
+    signal = rubric.evaluate([revoked], NOW)["signals"]["admissions_workflow"]
+    assert (signal["state"], signal["fact_ids"], signal["stale_fact_ids"]) == ("unknown", [], [notice.fact_id])
+    assert signal["freshness"] == "stale" and "rights no longer permit" in signal["statement"]
+    assert rubric.input_digest([revoked], NOW, 0)[0] != rubric.input_digest([notice], NOW, 0)[0]
+
+
+def test_evidence_held_by_a_campus_reallocation_review_is_only_a_hypothesis() -> None:
+    count = campuses(2)
+    held = replace(count, held=True)
+    assert rubric.eligibility(held, NOW) == "held"
+    signal = rubric.evaluate([held], NOW)["signals"]["campus_footprint"]
+    assert (signal["state"], signal["fact_ids"]) == ("hypothesis", [count.fact_id])
+    assert signal["statement"].startswith("Unverified")
+    assert rubric.input_digest([held], NOW, 1)[0] != rubric.input_digest([count], NOW, 1)[0]

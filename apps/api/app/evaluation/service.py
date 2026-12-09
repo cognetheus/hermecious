@@ -44,8 +44,9 @@ from app.core.clock import Clock
 from app.core.errors import Conflict, InvalidRequest, NotFound
 from app.evaluation.models import EvidenceEvalItem, EvidenceEvalRemediation, EvidenceEvalRun, EvidenceEvalVerdict
 from app.qualification.models import Assessment
-from app.research.service import associated_sources
+from app.research.service import associated_sources, deployment_environment
 from app.signals import rubric as signal_rubric
+from app.signals import service as signal_service
 from app.signals.models import SchoolSignalSnapshot
 
 TARGET_ACCOUNTS = 30
@@ -101,17 +102,9 @@ def provenance(db: Session, org: uuid.UUID, account: Account) -> str:
     return "real" if providers else "unsourced"
 
 
-def _evidence(fact: AccountFact, source: SourceRecord | None) -> signal_rubric.EvidenceFact:
-    return signal_rubric.EvidenceFact(
-        fact_id=str(fact.id),
-        claim_type=fact.claim_type,
-        value=fact.typed_value_json,
-        verification_status=fact.verification_status,
-        observed_at=fact.observed_at,
-        source_id=str(source.id) if source else None,
-        storage_class=source.permitted_storage_class if source else None,
-        source_expires_at=source.expires_at if source else None,
-    )
+def _evidence(fact: AccountFact, source: SourceRecord | None, now: datetime) -> signal_rubric.EvidenceFact:
+    """The brief's view of a fact, so withdrawn source rights (`revoked`) and expiry count here exactly as there."""
+    return signal_service.evidence_fact(fact, source, now, deployment_environment())
 
 
 def _citation(source: SourceRecord | None) -> dict[str, Any]:
@@ -144,7 +137,7 @@ def displayed_claims(db: Session, org: uuid.UUID, account_id: uuid.UUID, now: da
                 "display_text": f"{fact.claim_type}: {value}",
                 "fact_ids": [str(fact.id)],
                 "citations": [_citation(source)],
-                "eligibility": signal_rubric.eligibility(_evidence(fact, source), now),
+                "eligibility": signal_rubric.eligibility(_evidence(fact, source, now), now),
             }
         )
 
@@ -152,7 +145,7 @@ def displayed_claims(db: Session, org: uuid.UUID, account_id: uuid.UUID, now: da
         if conflicting:
             return "contradicted"
         states = {
-            signal_rubric.eligibility(_evidence(*by_id[i]), now) if i in by_id else "superseded" for i in fact_ids
+            signal_rubric.eligibility(_evidence(*by_id[i], now), now) if i in by_id else "superseded" for i in fact_ids
         }
         return "usable" if states == {"usable"} else sorted(states - {"usable"})[0]
 
@@ -409,7 +402,7 @@ def current_eligibility(db: Session, org: uuid.UUID, item: EvidenceEvalItem, now
         if fact_id not in facts:
             states.add("superseded")
         else:
-            states.add(signal_rubric.eligibility(_evidence(*facts[fact_id]), now))
+            states.add(signal_rubric.eligibility(_evidence(*facts[fact_id], now), now))
     return "usable" if states == {"usable"} else sorted(states - {"usable"})[0]
 
 

@@ -23,7 +23,8 @@ There are no URLs, hostnames or queries; the server rejects unknown fields. The 
 - `metadata_only` sources (`metadata_only_no_content`);
 - providers without a reviewed, fetch-licensed descriptor (`live_fetch_not_authorized`), such as first-party websites;
 - a descriptor that is disabled or wrong for the environment;
-- a rights-version mismatch.
+- a rights-version mismatch;
+- a source whose storage class the descriptor no longer licenses (`storage_class_not_licensed`, or `operation_not_licensed:store_*`), so a narrowed review stops new excerpts, refuses review and withholds stored excerpts at render.
 
 ### 3. Fetch
 
@@ -38,9 +39,9 @@ Documents come from a `DocumentFetcher` keyed by `(provider, external_key)`. Onl
 - invalid UTF-8;
 - bodies with no visible text.
 
-**Normalization:** HTML is reduced to visible text. Scripts, styles, templates, iframes and comments are dropped; control and bidi characters are removed; NFKC is applied.
+**Normalization:** HTML is reduced to visible text. Scripts, styles, templates, iframes and comments are dropped, and one left unclosed runs to the end of the document. Elements hidden by a `hidden` attribute or an inline `display: none` / `visibility: hidden` style are dropped with their content. Control and bidi characters are removed; NFKC is applied.
 
-**Budgets:** 60 000 normalized characters per run, 30 s per source and 60 s per run. Text exists only in memory; observations keep a SHA-256 hash and counts.
+**Budgets:** 60 000 normalized characters per run, 30 s per source and 60 s per run. Once the character budget is spent the run stops as `partial` (`char_budget`) and fetches nothing more. Text exists only in memory; observations keep a SHA-256 hash and counts.
 
 ### 5. Extraction (`rules-1.0`; `rules-1.1` after the 2026-10-25 audit: "online admission form" only when "online" qualifies the admission)
 
@@ -54,7 +55,7 @@ Documents come from a `DocumentFetcher` keyed by `(provider, external_key)`. Onl
 - **Locators:** each claim has an exact `[start, end)` locator into the normalized text, plus the span's SHA-256.
 - **Verification:** an independent verifier re-derives the claim from the span alone.
 - **Abstention:** negated statements and instruction-like text are skipped and counted. The rules never assert software, ownership, decision authority or need, and absence produces nothing.
-- **Limits:** at most 25 claims per run.
+- **Limits:** at most 25 claims per run, counted across every attempt of the run (a retry after a crash adds only what the budget has left).
 - **No model:** no ModelGateway is configured, so there is no model path.
 - **Not covered:** affiliation and expansion have no P1.2 claim type, so they are not extracted.
 
@@ -75,6 +76,14 @@ Accept or reject, with a reason, `expected_version` and an idempotency key.
 - **The terminal state** is written under the fenced job completion.
 - **Cancellation** is cooperative and checked before each source.
 - **Failure handling:** errors retry up to 3 attempts, after which the run is `failed`.
+
+## Amendment (proposed, awaiting owner): claim cap per run, not per account
+
+`OPUS_P3.1_PROMPT.md` says "≤25 claims/account". This ADR, `docs/contracts/research.md` and the code (`ResearchBudget.max_claims`) cap claims **per run**, so repeated runs on one account can accumulate more than 25 open (`proposed`) claims. That is a reinterpretation of the prompt that was not recorded as a conflict (AGENTS.md rule 9).
+
+- **Conflict:** per-account cap (prompt) versus per-run cap (implemented).
+- **Safe default proposed:** keep the per-run cap and add an account-level cap of 25 open `proposed` claims, refusing a new run (409) while an account already has 25 unreviewed proposals. Reviewing or rejecting proposals frees capacity; accepted facts are not counted.
+- **Not implemented** until the owner chooses, because it changes a documented limit.
 
 ## Consequences
 

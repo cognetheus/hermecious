@@ -31,7 +31,7 @@ KEYS = (
 )
 AGING_AFTER = timedelta(days=365)
 State = Literal["observed", "hypothesis", "conflicting", "unknown"]
-Eligibility = Literal["usable", "stale", "unauditable", "hypothesis", "disputed", "rejected"]
+Eligibility = Literal["usable", "stale", "revoked", "held", "unauditable", "hypothesis", "disputed", "rejected"]
 
 QUESTIONS = {
     "campus_footprint": "How many campuses does the school run, and does this campus manage its own administration?",
@@ -66,6 +66,11 @@ class EvidenceFact:
     storage_class: str | None = None
     source_expires_at: datetime | None = None
     attribution: str | None = None
+    # Why the source's rights no longer permit using this evidence (provider disabled, rights version changed,
+    # storage class no longer licensed); None while permitted. Set by the caller, which knows the descriptors.
+    rights_refusal: str | None = None
+    # The fact cites a listing whose campus link is in P2.3 `reallocation_review`: it may belong to another campus.
+    held: bool = False
 
 
 @dataclass
@@ -91,6 +96,10 @@ def eligibility(fact: EvidenceFact, now: datetime) -> Eligibility:
         return "hypothesis"
     if fact.source_expires_at is not None and fact.source_expires_at <= now:
         return "stale"
+    if fact.rights_refusal is not None:
+        return "revoked"  # never an affirmative observation once the source's rights are withdrawn
+    if fact.held:
+        return "held"  # the campus association is under review: unverified for this account until it is settled
     if fact.storage_class == "metadata_only":
         return "unauditable"  # a listing-only citation cannot certify how a school operates
     return "usable"
@@ -158,10 +167,11 @@ def _signal(key: str, facts: list[EvidenceFact], now: datetime) -> Signal:
         by_state.setdefault(eligibility(fact, now), []).append(fact)
     usable = [f for f in by_state.get("usable", []) if not _is_unknown_value(f)]
     disputed = by_state.get("disputed", [])
-    weak = by_state.get("hypothesis", []) + by_state.get("unauditable", [])
+    weak = by_state.get("hypothesis", []) + by_state.get("unauditable", []) + by_state.get("held", [])
     stale = by_state.get("stale", [])
+    revoked = by_state.get("revoked", [])
     signal = Signal(key, "unknown", "", CAVEATS[key], QUESTIONS[key])
-    signal.stale_fact_ids = sorted(f.fact_id for f in stale)
+    signal.stale_fact_ids = sorted(f.fact_id for f in stale + revoked)  # both need checking again before use
 
     if usable and (_conflicts(usable) or disputed):
         cited = usable + disputed
@@ -183,13 +193,15 @@ def _signal(key: str, facts: list[EvidenceFact], now: datetime) -> Signal:
         signal.statement = "Unknown: no current cited evidence."
         if stale:
             signal.statement = "Unknown now: earlier evidence has expired and needs to be checked again."
+        elif revoked:
+            signal.statement = "Unknown now: the source's rights no longer permit using earlier evidence."
     cited_facts = usable or weak or disputed
     if signal.state == "conflicting":
         cited_facts = usable + disputed
     if cited_facts:
         signal.freshness = _freshness(cited_facts, now)
         signal.evidence_at = max(f.observed_at for f in cited_facts).isoformat()
-    elif stale:
+    elif stale or revoked:
         signal.freshness = "stale"
     return signal
 
