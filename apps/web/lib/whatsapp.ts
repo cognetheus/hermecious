@@ -9,7 +9,7 @@ export type ConnectionStatus = {
   matches_configuration: boolean;
   test_outbound_enabled: boolean;
   test_sending_available: boolean;
-  live_outbound_enabled: false;
+  live_outbound_enabled: boolean;
   production_outreach: string;
 };
 
@@ -53,14 +53,28 @@ export type TestSend = {
   error_class?: string | null;
   provider_error_code?: string | null;
   confirmed_at?: string | null;
+  template_checked_at?: string | null;
+  accepted_at?: string | null;
+  catalog_changed_since_preview?: boolean;
+  audit?: { action: string; recorded_at: string; request_id: string | null }[];
   timeline?: { status: string; provider_timestamp: string; observed_at: string; error_code: string | null }[];
 };
 
 export type Preview = TestSend & { confirmation_nonce: string | null; replayed: boolean };
 
-/** Acceptance is not delivery: only a signed webhook moves a message past `accepted_unknown_delivery`. */
-export function deliveryLabel(delivery: Delivery): string {
-  if (delivery === null) return "not sent";
+// States in which no Graph call was made, or Meta definitively refused it: only these may read "not sent".
+const NOT_SENT_STATES = new Set(["awaiting_confirmation", "denied", "expired", "cancelled", "definitively_rejected"]);
+
+/** Acceptance is not delivery: only a signed webhook moves a message past `accepted_unknown_delivery`.
+ * An unknown outcome is never shown as "not sent" (ADR-028 §6): an indeterminate attempt may have reached the phone. */
+export function deliveryLabel(delivery: Delivery, state: string): string {
+  if (delivery === null) {
+    if (state === "indeterminate") {
+      return "unknown: possibly sent; check the test phone and the Meta dashboard before any new preview";
+    }
+    if (state === "reserved") return "in flight: outcome unknown";
+    return NOT_SENT_STATES.has(state) ? "not sent" : "unknown";
+  }
   if (delivery.status === "accepted_unknown_delivery") return "accepted by Meta, delivery unknown (no webhook yet)";
   return delivery.conflict ? `${delivery.status} (conflict: ${delivery.conflict})` : delivery.status;
 }

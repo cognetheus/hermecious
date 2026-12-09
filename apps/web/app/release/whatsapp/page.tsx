@@ -52,6 +52,9 @@ export default async function ReleaseReadiness() {
               {STATUS_LABEL[a.status]} · checked {karachiTime(a.checked_at)} · {a.fresh ? `valid until ${karachiTime(a.expires_at)}` : "expired"} · build{" "}
               {a.build_sha ?? "unknown"} · digest {a.digest.slice(0, 12)}
             </p>
+            <p aria-label="Provider identity">
+              Provider identity (masked): WABA {a.identity.waba ?? "none"} · phone {a.identity.phone ?? "none"} · mode {a.identity.mode ?? "none"}
+            </p>
             <table aria-label="Prerequisites">
               <thead>
                 <tr>
@@ -103,7 +106,8 @@ export default async function ReleaseReadiness() {
             {body.authorizations.map((x) => (
               <li key={x.id}>
                 {x.status}
-                {x.pause_reason ? ` (${x.pause_reason.replaceAll("_", " ")})` : ""} · {x.purpose} · at most {x.max_per_day} a day · until{" "}
+                {x.pause_reason ? ` (${x.pause_reason.replaceAll("_", " ")})` : ""} · {x.purpose} · at most {x.max_per_day} a day
+                {` (${body.pilot_capacity.used_today} used today, ${Math.max(0, x.max_per_day - body.pilot_capacity.used_today)} left)`} · until{" "}
                 {karachiTime(x.expires_at)}
                 {x.expired ? " (expired)" : ""}
                 {owner && x.status !== "revoked" && !x.expired ? <AuthorizationActions id={x.id} status={x.status} /> : null}
@@ -113,6 +117,27 @@ export default async function ReleaseReadiness() {
         )}
         {owner && ready && live.length === 0 ? <AuthorizeForm assessmentId={a.id} acknowledgement={body.acknowledgement} /> : null}
         {owner && !ready ? <p>A pilot can be authorized only from a fresh assessment that is ready for owner review.</p> : null}
+        <p>
+          Quiet hours: sends are allowed {body.pilot_capacity.business_hours} only. Next business window:{" "}
+          {karachiTime(body.pilot_capacity.next_business_window)}.
+        </p>
+      </section>
+      <section aria-labelledby="pilot-sends">
+        <h2 id="pilot-sends">Pilot sends (read-only history)</h2>
+        {body.recent_pilot_sends.length === 0 ? (
+          <p>No pilot sends.</p>
+        ) : (
+          <ol aria-label="Pilot sends">
+            {body.recent_pilot_sends.map((s) => (
+              <li key={s.id}>
+                {karachiTime(s.created_at)} · {s.state.replaceAll("_", " ")} · {s.template.name} to {s.contact}
+                {s.delivery ? ` · delivery: ${s.delivery.status}` : s.state === "indeterminate" ? " · delivery: unknown, possibly sent" : ""}
+                {s.denial_reason ? ` · denied: ${s.denial_reason}` : ""}
+                {s.error_class ? ` · error: ${s.error_class}` : ""}
+              </li>
+            ))}
+          </ol>
+        )}
       </section>
       <section aria-labelledby="rollback">
         <h2 id="rollback">Stop and roll back</h2>

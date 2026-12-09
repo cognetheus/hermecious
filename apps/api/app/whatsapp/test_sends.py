@@ -1,6 +1,8 @@
 """Provider-authoritative templates and the single guarded operator test send (P5.3, ADR-028).
 
-This is the only caller of `MetaCloudTransport.send_template` in the application. It sends **one** approved
+This is the only caller of `MetaCloudTransport.send_template` for a *test* number. (Since P5.5/ADR-030 the gated
+production pilot in `app/release/pilot.py` is the only other sender, and `app/release/service.py` reads the
+production catalog read-only; the WAAD-10 unit test pins exactly these importers.) It sends **one** approved
 template to **one** registered, operator-owned test number, after an owner confirms an exact preview. It is never
 reachable from campaigns, drafts, accounts, contacts or jobs.
 
@@ -9,12 +11,14 @@ reachable from campaigns, drafts, accounts, contacts or jobs.
    expiry.
 2. `confirm` (owner, CSRF):
    - checks the digest and nonce;
-   - re-checks every condition fresh: mode, test kill switch, the live-outbound refusal, the binding, the
+   - re-checks every condition fresh: mode, test kill switch, the live-outbound refusal, the binding;
+   - re-fetches the template from Meta (APPROVED, same template id, category and components);
+   - then, under locks (connection row, recipient row, thread row) in the reservation's transaction, re-reads the
      recipient (active, still allowlisted, not suppressed, not a sourced contact), the daily cap, and that no
      send is in flight;
-   - re-fetches the template from Meta (APPROVED, same components);
    - **reserves** (commit), then makes exactly one Graph call, then records `provider_accepted`,
      `definitively_rejected` or `indeterminate`.
+   Every confirmation, denial, expiry and cancellation is audited.
 3. Nothing is ever resent automatically. A stale reservation can only be marked `indeterminate` by an owner.
 
 `sent`, `delivered` and `read` come only from signed webhooks (P5.2), joined by `(connection, wamid)` on read.
@@ -36,13 +40,14 @@ from sqlalchemy.orm import Session
 
 from app.accounts import management
 from app.accounts import service as account_service
+from app.accounts.models import ActionAudit
 from app.auth.dependencies import Capability
 from app.auth.service import Actor
 from app.contacts import addresses
 from app.contacts import service as contacts
 from app.contacts.models import Contact, SuppressionEntry
 from app.core.clock import BUSINESS_TZ, Clock
-from app.core.errors import Conflict, DependencyUnavailable, Forbidden, NotFound, Unprocessable
+from app.core.errors import Conflict, DependencyUnavailable, Forbidden, NotFound, RateLimited, Unprocessable
 from app.core.request_context import current_request_id
 from app.core.settings import Settings
 from app.inbox import service as inbox
@@ -73,6 +78,7 @@ PREVIEW_TTL = timedelta(minutes=10)
 TEMPLATE_FRESHNESS = timedelta(minutes=15)
 STALE_RESERVATION = timedelta(minutes=2)
 DAILY_CAP = 3  # confirmed attempts per organization per Asia/Karachi day (internal safety default)
+SYNC_INTERVAL = timedelta(seconds=60)  # P5.3.2: at most one catalog read per connection per minute
 ATTEMPTED = ("reserved", "provider_accepted", "definitively_rejected", "indeterminate")
 STATE_OF = {
     "accepted": "provider_accepted",
@@ -115,6 +121,14 @@ def sync_templates(db: Session, *, actor: Actor, clock: Clock, settings: Setting
     account_service._require(actor, Capability.ADMINISTER)
     _require_test_mode(settings)
     connection = connections.connection_for(db, actor.organization_id, settings)
+    last = db.scalar(
+        select(func.max(ProviderTemplate.fetched_at)).where(
+            ProviderTemplate.provider_connection_id == connection.connection_id
+        )
+    )
+    if last is not None and (wait := last + SYNC_INTERVAL - clock.now()) > timedelta(0):
+        raise RateLimited("the template catalog was read from Meta less than a minute ago; try again shortly",
+                          headers={"Retry-After": str(max(1, int(wait.total_seconds()) + 1))})  # fmt: skip
     try:
         fetched = _transport(settings, connection, clock.now).list_templates()
     except wa.ProviderCallError as exc:
@@ -393,10 +407,26 @@ def preview(
 # --- confirm -----------------------------------------------------------------------------------------------------
 
 
-def _deny(db: Session, row: ProviderTestSend, reason: str, now: datetime) -> Conflict:
+def _deny(db: Session, actor: Actor, clock: Clock, row: ProviderTestSend, reason: str, now: datetime) -> Conflict:
+    """Record a denial, audited in the same commit (who tried a blocked real send, why, and the request id)."""
     row.state, row.denial_reason, row.updated_at, row.version = "denied", reason, now, row.version + 1
+    hint = db.scalar(select(ProviderTestRecipient.address_hint).where(ProviderTestRecipient.id == row.recipient_id))
+    management._audit(db, actor, clock, "whatsapp.test_send_denied", row.id,
+                      {"reason": reason, "recipient": hint, "template": row.template_name},
+                      target_type="provider_test_send")  # fmt: skip
     db.commit()
     return Conflict(f"test send denied: {reason}")
+
+
+def _deny_fresh(db: Session, actor: Actor, clock: Clock, send_id: uuid.UUID, reason: str) -> Conflict:
+    """A denial found after the thread was touched: undo everything uncommitted (no thread for a denied send), then
+    record the denial on a freshly locked row, unless a concurrent confirmation already settled it."""
+    db.rollback()
+    row = _lock(db, actor.organization_id, send_id)
+    if row.state != "awaiting_confirmation":
+        db.rollback()
+        return Conflict(f"this test send is {row.state}")
+    return _deny(db, actor, clock, row, reason, clock.now())
 
 
 def _lock(db: Session, org: uuid.UUID, send_id: uuid.UUID) -> ProviderTestSend:
@@ -421,7 +451,11 @@ def confirm(
     preview_digest: str,
     nonce: str,
 ) -> tuple[ProviderTestSend, bool]:
-    """Owner-only. Returns (row, sent_now). Exactly one Graph call per preview, ever."""
+    """Owner-only. Returns (row, sent_now). Exactly one Graph call per preview, ever.
+
+    The template is re-fetched from Meta first. Every recipient condition (revocation, allowlist, suppression,
+    sourced contact) and the daily cap are then read again under locks, in the transaction that commits the
+    reservation, so a STOP, a revocation or another confirmation that lands during the Meta round-trip is seen."""
     account_service._require(actor, Capability.ADMINISTER)
     org = actor.organization_id
     row = _lock(db, org, send_id)
@@ -438,35 +472,76 @@ def confirm(
     now = clock.now()
     if now >= row.expires_at:
         row.state, row.updated_at, row.version = "expired", now, row.version + 1
+        management._audit(db, actor, clock, "whatsapp.test_send_expired", row.id, {"template": row.template_name},
+                          target_type="provider_test_send")  # fmt: skip
         db.commit()
         raise Conflict("the preview expired; create a new one")
-    # Fresh checks, in the same transaction as the reservation.
     if settings.whatsapp_mode not in ("contract_test", "provider_test") or settings.live_outbound_enabled:
-        raise _deny(db, row, "not_test_mode", now)
+        raise _deny(db, actor, clock, row, "not_test_mode", now)
     if not settings.whatsapp_test_outbound_enabled:
-        raise _deny(db, row, "test_outbound_disabled", now)
+        raise _deny(db, actor, clock, row, "test_outbound_disabled", now)
     try:
         connection = connections.connection_for(db, org, settings)
     except (NotFound, Forbidden):
-        raise _deny(db, row, "connection_mismatch", now) from None
-    version = db.scalar(select(ProviderConnection.version).where(ProviderConnection.id == connection.connection_id))
-    if (
-        connection.connection_id != row.provider_connection_id
-        or version != row.connection_version
-        or not connection.enabled
-    ):
-        raise _deny(db, row, "connection_changed", now)
+        raise _deny(db, actor, clock, row, "connection_mismatch", now) from None
+    if connection.connection_id != row.provider_connection_id or not connection.enabled:
+        raise _deny(db, actor, clock, row, "connection_changed", now)
     recipient = db.scalar(select(ProviderTestRecipient).where(ProviderTestRecipient.id == row.recipient_id))
-    if recipient is None or recipient.status != "active":
-        raise _deny(db, row, "recipient_revoked", now)
+    if recipient is None or recipient.status != "active":  # early and cheap: no Meta call for a revoked recipient
+        raise _deny(db, actor, clock, row, "recipient_revoked", now)
     keys = contacts.keyring(settings)
+    early = _allowlisted(settings, keys, recipient.key_id, recipient.address_digest)
+    if early is None:
+        raise _deny(db, actor, clock, row, "recipient_not_allowlisted", now)
+    if _suppressed(db, org, keys, early):  # early and cheap; read again under the thread lock below
+        raise _deny(db, actor, clock, row, "recipient_suppressed", now)
+    if _sourced_contact(db, org, keys, early):
+        raise _deny(db, actor, clock, row, "recipient_is_sourced_contact", now)
+    sender = _transport(settings, connection, clock.now)
+    try:  # revalidate the template with Meta first; everything below is read again after this round-trip
+        current = next(
+            (t for t in sender.list_templates(name=row.template_name)
+             if t.name == row.template_name and t.language == row.template_language),
+            None,
+        )  # fmt: skip
+    except wa.ProviderCallError as exc:
+        raise _deny(db, actor, clock, row, f"template_check_failed_{exc.error_class}", now) from None
+    template_checked_at = clock.now()
+    previewed = db.scalar(select(ProviderTemplate.template_id).where(ProviderTemplate.id == row.template_row_id))
+    if (
+        current is None
+        or current.provider_status != "APPROVED"
+        or current.components_digest != row.components_digest
+        or current.category != row.template_category  # a recategorized template is not what was previewed
+        or current.template_id != previewed
+    ):
+        raise _deny(db, actor, clock, row, "template_changed", now)
+    # Serialize confirmations per connection (the daily cap and the in-flight check cannot race), then lock the
+    # recipient (a concurrent revocation is seen) and the thread (the STOP writer touches it before suppressing).
+    version = db.scalar(
+        select(ProviderConnection.version)
+        .where(ProviderConnection.id == connection.connection_id, ProviderConnection.enabled.is_(True))
+        .with_for_update()
+    )
+    if version != row.connection_version:
+        raise _deny(db, actor, clock, row, "connection_changed", now)
+    recipient = db.scalar(
+        select(ProviderTestRecipient)
+        .where(ProviderTestRecipient.id == row.recipient_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if recipient is None or recipient.status != "active":
+        raise _deny(db, actor, clock, row, "recipient_revoked", now)
     e164 = _allowlisted(settings, keys, recipient.key_id, recipient.address_digest)
     if e164 is None:
-        raise _deny(db, row, "recipient_not_allowlisted", now)
+        raise _deny(db, actor, clock, row, "recipient_not_allowlisted", now)
+    party = inbox.Party(connection.connection_id, recipient.key_id, recipient.address_digest, recipient.address_hint)
+    inbox.lock_thread(db, org=org, party=party, at=now, now=now)  # the P5.4 thread, locked until the reservation
     if _suppressed(db, org, keys, e164):
-        raise _deny(db, row, "recipient_suppressed", now)
+        raise _deny_fresh(db, actor, clock, send_id, "recipient_suppressed")
     if _sourced_contact(db, org, keys, e164):
-        raise _deny(db, row, "recipient_is_sourced_contact", now)
+        raise _deny_fresh(db, actor, clock, send_id, "recipient_is_sourced_contact")
     day_start = datetime.combine(now.astimezone(BUSINESS_TZ).date(), datetime.min.time(), BUSINESS_TZ)
     used_today = db.scalar(
         select(func.count()).select_from(ProviderTestSend).where(
@@ -475,27 +550,11 @@ def confirm(
         )
     )  # fmt: skip
     if (used_today or 0) >= DAILY_CAP:
-        raise _deny(db, row, "daily_cap_reached", now)
-    sender = _transport(settings, connection, clock.now)
-    try:  # revalidate the template with Meta immediately before the send
-        current = next(
-            (t for t in sender.list_templates(name=row.template_name)
-             if t.name == row.template_name and t.language == row.template_language),
-            None,
-        )  # fmt: skip
-    except wa.ProviderCallError as exc:
-        raise _deny(db, row, f"template_check_failed_{exc.error_class}", now) from None
-    if current is None or current.provider_status != "APPROVED" or current.components_digest != row.components_digest:
-        raise _deny(db, row, "template_changed", now)
+        raise _deny_fresh(db, actor, clock, send_id, "daily_cap_reached")
     row.state, row.confirmed_by, row.confirmed_at = "reserved", actor.user_id, now
     row.simulated_transport = not sender.real_network
     row.updated_at, row.version = now, row.version + 1
     try:  # the reservation, its in-flight uniqueness check and the P5.4 thread commit together
-        inbox.touch(
-            db, org=org, party=inbox.Party(connection.connection_id, recipient.key_id, recipient.address_digest,
-                                           recipient.address_hint),
-            at=now, inbound_seq=0, now=now,
-        )  # fmt: skip
         db.commit()  # reserved before any network call: a crash leaves a visible reservation, never a resend
     except IntegrityError:
         db.rollback()
@@ -528,7 +587,9 @@ def confirm(
         row.error_class = refused_class
     management._audit(db, actor, clock, "whatsapp.test_send_confirmed", row.id,
                       {"state": state, "error_class": row.error_class, "provider_error_code": row.provider_error_code,
-                       "recipient": recipient.address_hint, "template": row.template_name},
+                       "recipient": recipient.address_hint, "template": row.template_name,
+                       "template_checked_at": template_checked_at.isoformat(), "reserved_at": now.isoformat(),
+                       "accepted_at": result.received_at_utc.isoformat() if result is not None else None},
                       target_type="provider_test_send")  # fmt: skip
     db.commit()
     return row, True
@@ -541,6 +602,8 @@ def cancel(db: Session, *, actor: Actor, clock: Clock, send_id: uuid.UUID) -> Pr
         db.rollback()
         raise Conflict(f"only a preview awaiting confirmation can be cancelled (this one is {row.state})")
     row.state, row.updated_at, row.version = "cancelled", clock.now(), row.version + 1
+    management._audit(db, actor, clock, "whatsapp.test_send_cancelled", row.id, {"template": row.template_name},
+                      target_type="provider_test_send")  # fmt: skip
     db.commit()
     return row
 
@@ -610,10 +673,30 @@ def view(db: Session, row: ProviderTestSend, *, full: bool) -> dict[str, Any]:
         return out  # observers: redacted status only
     recipient = db.scalar(select(ProviderTestRecipient).where(ProviderTestRecipient.id == row.recipient_id))
     template = db.scalar(select(ProviderTemplate).where(ProviderTemplate.id == row.template_row_id))
+    # The catalog row is upserted in place on every sync: its wording is shown only while it is still exactly what
+    # was previewed (same components digest); otherwise the text is withheld and flagged, never substituted.
+    same = template is not None and template.components_digest == row.components_digest
+    audits: list[dict[str, Any]] = [
+        {"action": a.action_type, "recorded_at": a.recorded_at.isoformat(), "request_id": a.request_id,
+         "details": a.details_json}
+        for a in db.scalars(
+            select(ActionAudit)
+            .where(ActionAudit.organization_id == row.organization_id, ActionAudit.target_type == "provider_test_send",
+                   ActionAudit.target_id == row.id)
+            .order_by(ActionAudit.recorded_at, ActionAudit.id)
+        )
+    ]  # fmt: skip
+    confirmed: dict[str, Any] = next(
+        (dict(a["details"]) for a in audits if a["action"] == "whatsapp.test_send_confirmed"), {}
+    )
     return out | {
         "template": {"name": row.template_name, "language": row.template_language, "category": row.template_category},
         "parameters": row.params_json,
-        "preview_text": _render(template.body_text if template else None, row.params_json),
+        "preview_text": _render(template.body_text, row.params_json) if same and template else None,
+        "catalog_changed_since_preview": not same,
+        "template_checked_at": confirmed.get("template_checked_at"),
+        "accepted_at": confirmed.get("accepted_at"),
+        "audit": audits,
         "recipient": recipient.address_hint if recipient else None,
         "preview_digest": row.preview_digest, "expires_at": row.expires_at.isoformat(),
         "denial_reason": row.denial_reason, "provider_message_id": row.provider_message_id,
@@ -646,5 +729,9 @@ def connection_status(db: Session, org: uuid.UUID, settings: Settings) -> dict[s
                                           settings.whatsapp_mode)),
         "test_outbound_enabled": settings.whatsapp_test_outbound_enabled,
         "test_sending_available": settings.whatsapp_mode in ("contract_test", "provider_test"),
-        "live_outbound_enabled": False, "production_outreach": "disabled until P5.5",
+        "live_outbound_enabled": settings.live_outbound_enabled,
+        "production_outreach": (
+            "enabled by deployment flag (each send still needs an owner-confirmed pilot preview)"
+            if settings.live_outbound_enabled else "disabled (HERMECIOUS_LIVE_OUTBOUND_ENABLED is off)"
+        ),
     }  # fmt: skip

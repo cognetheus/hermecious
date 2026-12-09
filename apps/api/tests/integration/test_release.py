@@ -5,6 +5,7 @@ opt-in evidence, P4.4 approved content bound to a Meta template from a (faked) p
 traffic and owner attestations. Every number is synthetic and zero-filled.
 """
 
+import contextlib
 import json
 import threading
 import uuid
@@ -47,7 +48,8 @@ SECRET = "synthetic-production-app-secret-0123456789"
 NUMBER, DIGITS = "+920000000301", "920000000301"
 TEMPLATE_ID = "900000000000010"
 TOKEN = "EAA-synthetic-production-token-never-real"
-ATTESTATIONS = ("meta_business_verification", "pakistan_legal_review", "real_test_receipt", "operations_readiness")
+ATTESTATIONS = ("meta_business_verification", "meta_app_permissions", "pakistan_legal_review", "real_test_receipt",
+                "operations_readiness")  # fmt: skip
 
 
 def catalog(status: str = "APPROVED", body: str = "Assalam o alaikum {{1}}, a short note about admissions.") -> bytes:
@@ -307,7 +309,8 @@ def test_release_01_02_04_missing_identity_receipt_audit_consent_or_review_is_ne
     assert nothing["status"] == "no_go" and nothing["grants_sending"] is False
     assert nothing["banner"] == "PRODUCTION OUTBOUND DISABLED UNTIL SEPARATE OPERATOR GO-LIVE"
     for code in ("provider_identity", "real_test_receipt", "webhook_health", "template_catalog", "opt_in_evidence",
-                 "approved_content", "meta_business_verification", "pakistan_legal_review"):  # fmt: skip
+                 "approved_content", "meta_business_verification", "meta_app_permissions",
+                 "pakistan_legal_review"):  # fmt: skip
         assert checks[code] == "BLOCKED_EXTERNAL", code
     assert checks["school_evidence_audit"] == "FAILED"  # RELEASE-02: no finalized real P3.4 audit
     assert checks["deployment_identity"] == "UNKNOWN"
@@ -377,7 +380,7 @@ def test_release_03_this_drafts_approval_is_rechecked_even_when_readiness_is_unc
     assert world.graph.posts() == []
 
 
-def test_release_04_consent_revocation_or_suppression_between_preview_and_confirm_blocks(world: World) -> None:
+def test_release_04_consent_revocation_between_preview_and_confirm_blocks(world: World) -> None:
     other = add_contact(world.client, world.operator, world.account, "+920000000302").json()["id"]
     permission = record(world.client, world.operator, other).json()["permission_id"]
     assert review(world.owner_client, world.owner, other, permission).status_code == 201  # readiness keeps opt-in
@@ -389,8 +392,17 @@ def test_release_04_consent_revocation_or_suppression_between_preview_and_confir
     assert denied(refused, "readiness_invalidated") and sends(world.app)[-1].state == "denied"
     p = world.preview()
     assert p.status_code == 409  # and a new preview for it is refused
-    assert suppress(world.client, world.operator, other).status_code == 201
     assert world.graph.posts() == []
+
+
+def test_release_04_suppressing_the_approved_contact_between_preview_and_confirm_blocks(world: World) -> None:
+    world.authorize()
+    world.go_live()
+    p = world.preview().json()
+    assert suppress(world.client, world.operator, world.contact).status_code == 201  # the approved recipient
+    refused = world.confirm(p)
+    assert refused.status_code == 409 and "pilot send denied" in refused.json()["error"]["message"]
+    assert world.graph.posts() == [] and sends(world.app)[-1].state == "denied"
 
 
 def test_release_04_opt_out_suppression_blocks_and_past_observations_stay(app: FastAPI, world: World) -> None:
@@ -803,3 +815,190 @@ def test_release_05_pilot_limits_are_enforced(world: World) -> None:
     assert world.owner_post("/pilot", base | {"days": 15}).status_code == 422
     assert world.owner_post("/pilot", base).status_code == 201
     assert world.owner_post("/pilot", base).status_code == 409  # one live pilot per connection
+
+
+# --- audit group G14 -----------------------------------------------------------------------------------------------
+
+
+def preview_draft(world: World, created: dict[str, Any], params: list[str]) -> dict[str, Any]:
+    body = {"draft_id": created["id"], "parameters": params, "idempotency_key": f"pilot-{uuid.uuid4().hex[:12]}"}
+    response = world.client.post(f"{API}/pilot-sends", json=body, headers=mutation_headers(world.operator))
+    assert response.status_code == 201, response.text
+    found: dict[str, Any] = response.json()
+    return found
+
+
+def audit_actions(app: FastAPI, target: str) -> list[str]:
+    with db(app) as session:
+        return list(
+            session.scalars(
+                text("SELECT action_type FROM action_audits WHERE target_id = :t ORDER BY recorded_at, id"),
+                {"t": target},
+            )
+        )
+
+
+def test_release_07_an_operator_repeating_a_send_never_sends_twice(world: World) -> None:
+    world.authorize()  # three a day: the cap alone would allow a repeat
+    world.go_live()
+    first = world.confirm(world.preview().json()).json()
+    assert first["state"] == "provider_accepted"
+    again = world.preview()  # the same approved draft, a new idempotency key, the same parameters
+    assert again.status_code == 201, again.text
+    refused = world.confirm(again.json())
+    assert denied(refused, "approval_already_sent") and len(world.graph.posts()) == 1
+    assert "release.pilot_denied" in audit_actions(world.app, again.json()["id"])
+
+
+def test_release_07_the_same_contact_is_not_messaged_again_within_seven_days(app: FastAPI, world: World) -> None:
+    auth = world.authorize()
+    world.go_live()
+    assert world.confirm(world.preview().json()).json()["state"] == "provider_accepted"
+    newer = draft(world.client, world.operator, world.campaign["id"], world.account)  # a new revision, same contact
+    assert newer.status_code == 201, newer.text
+    app.state.clock.advance(timedelta(seconds=1))
+    approval = world.client.post(f"/api/v1/drafts/{newer.json()['id']}/approve", json={
+        "content_digest": newer.json()["content_digest"], "contact_id": world.contact,
+        "template_ref": f"meta:{TEMPLATE_ID}", "reason": "Grounded and polite; checked against the evidence",
+        "idempotency_key": f"apr-{uuid.uuid4().hex[:12]}",
+    }, headers=mutation_headers(world.operator))  # fmt: skip
+    assert approval.status_code == 201, approval.text
+    assert world.owner_post(f"/pilot/{auth['id']}/revoke").json()["status"] == "revoked"
+    world.authorize()  # a fresh pilot bound to the newer approval
+    refused = world.confirm(preview_draft(world, newer.json(), ["Later"]))
+    assert denied(refused, "contact_frequency_cap") and len(world.graph.posts()) == 1
+
+
+def test_release_07_re_authorizing_on_the_same_day_does_not_reset_the_daily_cap(world: World) -> None:
+    other = world.approve_another(1, "+920000000303")
+    auth = world.authorize(max_per_day=1)
+    world.go_live()
+    assert world.confirm(world.preview().json()).json()["state"] == "provider_accepted"
+    assert world.owner_post(f"/pilot/{auth['id']}/revoke").json()["status"] == "revoked"
+    world.authorize(max_per_day=1)
+    refused = world.confirm(preview_draft(world, other, ["Second"]), number="+920000000303")
+    assert denied(refused, "daily_cap_reached") and len(world.graph.posts()) == 1
+
+
+def test_release_08_two_previews_confirmed_at_once_respect_the_daily_cap(app: FastAPI, world: World) -> None:
+    other = world.approve_another(1, "+920000000303")
+    world.authorize(max_per_day=1)
+    world.go_live()
+    previews = [(world.preview().json(), NUMBER), (preview_draft(world, other, ["Second"]), "+920000000303")]
+    inside = threading.Barrier(2)
+
+    def both_inside_the_meta_check() -> None:  # both confirmations passed every pre-check before either reserves
+        with contextlib.suppress(threading.BrokenBarrierError):
+            inside.wait(timeout=10)
+
+    world.graph.during_catalog = both_inside_the_meta_check
+    statuses: list[int] = []
+    start = threading.Barrier(2)
+
+    def race(created: dict[str, Any], number: str) -> None:
+        local = TestClient(app, raise_server_exceptions=False)
+        csrf = logged_in(local, "owner@pl.example")
+        start.wait(timeout=10)
+        statuses.append(world.confirm(created, number=number, who=(local, csrf)).status_code)
+
+    racers = [threading.Thread(target=race, args=pair) for pair in previews]
+    for t in racers:
+        t.start()
+    for t in racers:
+        t.join(timeout=60)
+    assert not inside.broken  # the two really overlapped
+    assert sorted(statuses) == [200, 409] and len(world.graph.posts()) == 1
+
+
+def opt_out_now(app: FastAPI, world: World) -> None:
+    """The contact's opt-out lands (as the P5.2 processor records it) while the confirmation is in progress."""
+    from app.contacts.models import Contact, SuppressionEntry  # noqa: PLC0415
+
+    with db(app) as session:
+        contact = session.get(Contact, uuid.UUID(world.contact))
+        assert contact is not None
+        entry = SuppressionEntry(organization_id=contact.organization_id, channel="whatsapp", key_id=contact.key_id,
+                                 address_digest=contact.address_digest, address_hint=contact.address_hint,
+                                 reason="opt_out", contact_id=contact.id, created_by=world.team.actor.user_id,
+                                 created_at=app.state.clock.now())  # fmt: skip
+        session.add(entry)
+        session.commit()
+
+
+@pytest.mark.parametrize("when", ["during_the_meta_check", "after_the_reservation"])
+def test_release_09_an_opt_out_while_confirming_stops_the_send(
+    app: FastAPI, world: World, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    world.authorize()
+    world.go_live()
+    p = world.preview().json()
+    if when == "during_the_meta_check":
+        world.graph.during_catalog = lambda: opt_out_now(app, world)
+    else:
+        real = pilot._fence
+
+        def fence(*args: Any, **kwargs: Any) -> Any:
+            if not kwargs["lock"]:  # the re-read between the reservation and the network call
+                opt_out_now(app, world)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(pilot, "_fence", fence)
+    stopped = world.confirm(p)
+    assert stopped.status_code == 409 and "stopped before the network call" in stopped.json()["error"]["message"]
+    assert "eligibility_deny" in stopped.json()["error"]["message"]
+    assert world.graph.posts() == [] and sends(app)[-1].denial_reason == "stopped_before_send"
+    assert "release.pilot_stopped" in audit_actions(app, p["id"])
+
+
+@pytest.mark.parametrize("state", ["paused", "blocked"])
+def test_release_09_a_paused_or_blocked_conversation_with_the_contact_stops_a_pilot_send(
+    app: FastAPI, world: World, state: str
+) -> None:
+    from app.conversations import service as conversations  # noqa: PLC0415
+    from app.inbox.models import InboxThread  # noqa: PLC0415
+
+    hello = envelope(change(messages=(message("wamid.SYNPILOTHELLO", sender=DIGITS, text="Hello", minutes_ago=0.2),)))
+    assert webhook(world.client, hello).status_code == 200  # the contact wrote in: a P5.4 thread exists
+    drain(app)
+    world.authorize()
+    world.go_live()
+    p = world.preview().json()
+    with db(app) as session:  # an owner paused or blocked that conversation (P6.3)
+        thread_id = session.scalar(select(InboxThread.id))
+        assert thread_id is not None
+        conversations.ensure(session, world.team.org, thread_id, app.state.clock.now())
+        session.execute(text("UPDATE conversation_owners SET state = :s"), {"s": state})
+        session.commit()
+    assert denied(world.confirm(p), f"conversation_{state}") and world.graph.posts() == []
+
+
+def test_release_07_expiry_and_cancellation_are_audited(app: FastAPI, world: World) -> None:
+    world.authorize()
+    world.go_live()
+    p = world.preview().json()
+    cancelled = world.preview(["Other"]).json()
+    assert world.client.post(f"{API}/pilot-sends/{cancelled['id']}/cancel",
+                             headers=mutation_headers(world.operator)).status_code == 200  # fmt: skip
+    assert "release.pilot_cancelled" in audit_actions(app, cancelled["id"])
+    app.state.clock.advance(timedelta(minutes=11))
+    world.owner_client.cookies.clear()
+    world.owner = logged_in(world.owner_client, "owner@pl.example")
+    assert denied(world.confirm(p), "expired")
+    assert "release.pilot_expired" in audit_actions(app, p["id"]) and world.graph.posts() == []
+
+
+def test_release_01_production_app_permissions_must_be_attested_before_ready(
+    app: FastAPI, graph: Graph, no_egress: list[str], production_approval: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys  # noqa: PLC0415
+
+    without = tuple(k for k in ATTESTATIONS if k != "meta_app_permissions")
+    monkeypatch.setattr(sys.modules[__name__], "ATTESTATIONS", without)
+    world = World(app, graph)  # everything else is in place and attested
+    assessment = world.owner_post("/readiness/evaluate").json()
+    assert assessment["status"] != "ready_for_operator_review"
+    assert by_code(assessment)["meta_app_permissions"] == "BLOCKED_EXTERNAL"
+    body = {"kind": "meta_app_permissions", "statement": "Owner confirmed the production app's messaging permissions.",
+            "evidence_ref": "doc://owner/meta_app_permissions/2026-10-22"}  # fmt: skip
+    assert world.owner_post("/attestations", body).status_code == 201
+    assert world.ready()["status"] == "ready_for_operator_review"

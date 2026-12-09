@@ -114,3 +114,41 @@ The pilot's own mechanics are tested through one narrow, documented test seam th
 
 - **Between the reservation and the call**, the pilot re-reads the global stop, the live gate, **the pilot authorization** (paused for human takeover or a quality alert, revoked, expired) and **the connection** (disabled). Any change ends the attempt as `stopped_before_send`.
 - **Circuit breaker:** a `provider_auth` or `provider_quota` outcome automatically pauses the pilot (`pause_reason: provider_error`). Nothing more reaches Meta until an owner resumes it.
+
+## Amendment (2026-12-09, audit group G14): factual corrections to match the code
+
+This amendment does not change the status line above. Every change fails closed.
+
+- **One send per approved revision.** A confirm is denied with `approval_already_sent` if any attempted pilot send exists for the same P4.4 approval. Attempted means `reserved`, `provider_accepted`, `definitively_rejected` or `indeterminate`.
+- **P4.3 frequency rules now apply to real sends.** `decide()` receives a `Usage` computed from the attempted pilot sends: the contact's last attempt and the organization's attempts today. So the 7-day per-contact gap defers with `contact_frequency_cap`.
+- **Daily cap (§2).** The cap counts attempted sends per provider connection and Asia/Karachi day, across authorizations. Revoking and re-authorizing on the same day no longer resets it.
+- **Confirm order (§3).**
+  1. The pre-checks run as before, with these additions:
+     - a send in flight on the connection returns 409 without consuming the preview;
+     - the one-send-per-approval rule;
+     - the P6.3 conversation state.
+  2. Meta's catalog is read.
+  3. Then the authorization row is locked, so confirmations of one pilot run one at a time until the reservation commits. Everything that can stop unsent work is read again: kill switch, live gate, pilot status, connection, in-flight, daily cap, one-send-per-approval, `decide()` and the conversation state.
+  4. Between the reservation and the call, `decide()` and the conversation state are read again too. An opt-out or a consent revocation committed meanwhile therefore ends the attempt as `stopped_before_send`.
+  5. A change found after the Meta read also ends as `stopped_before_send`, with the cause in the message and in the `release.pilot_stopped` audit entry.
+- **Conversation ownership (P6.3).** A pilot confirm is denied, or stopped, when the contact's P5.4 thread on this connection has a P6.3 owner state of `paused` or `blocked`.
+- **Audit.** Denials, expiries, cancellations and stops are audited as `release.pilot_denied`, `release.pilot_expired`, `release.pilot_cancelled` and `release.pilot_stopped`.
+- **Readiness (§1).** A new owner attestation kind, `meta_app_permissions`, covers RELEASE-01 "identity/permissions" (migration 0043). It is `BLOCKED_EXTERNAL` until attested.
+- **Review page.** The page now shows:
+  - the masked provider identity;
+  - today's used and remaining pilot capacity;
+  - the business-hours rule and the next business window;
+  - a read-only history of recent pilot sends.
+
+  A pilot send's view includes the masked contact and the rendered template body. The body is shown only while the catalog still has the previewed components; otherwise it is flagged `catalog_changed_since_preview`.
+
+## Amendment (proposed, awaiting owner): template parameters are operator text
+
+What reaches Meta is the template body plus the preview's `parameters`. Those parameters are operator-entered plain text. They are checked only for shape (no digits or links) and count. They are not bound to the P4.4 approval, and the P4.2 grounding verifier does not see them. An unsupported claim placed in a parameter would therefore reach the contact without approval.
+
+- **Owner decision needed:** pick one of these:
+  - bind the parameter values, or their digest, into the P4.4 approval and reject preview parameters that differ;
+  - derive the parameters server-side from approved draft fields;
+  - run the P4.2 grounding verifier on them.
+- **Proposed safe default:** bind the parameter digest into the approval and refuse any preview whose parameters differ. This is part of the §6 production-approval decision, and stays closed today because P4.4 has no production approval.
+- **Meanwhile:** the confirming owner now sees the fully rendered body in the preview.

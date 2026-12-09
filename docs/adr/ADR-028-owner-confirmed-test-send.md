@@ -101,3 +101,39 @@ Observers see redacted status only and no controls. There is no "send to account
 - **Evidence flag:** each test send records `simulated_transport` (true unless the pinned real Graph client made the call; existing rows default to true). The P5.5 readiness check counts only real sends as WATEST-10 evidence, so a contract-test fake plus a synthetic webhook can never pass.
 - **Collisions:** a contact can no longer be created on an active test recipient's number (P5.4: a test phone is never a prospect). A contact that already exists, for example from an import, is still denied at confirmation (`recipient_is_sourced_contact`).
 - **Reservation:** the in-flight uniqueness check and the P5.4 thread update commit together, so a concurrent confirmation returns 409 rather than 500.
+
+## Amendment (2026-12-09, audit group G14): factual corrections to match the code
+
+This amendment does not change the status line above.
+
+- **§1, importers.** Since P5.5 and ADR-030, `test_sends.py` is no longer the only module that imports the transport. `app/release/pilot.py` is the second sender (the gated production pilot), and `app/release/service.py` reads the production catalog read-only. The WAAD-10 unit test pins exactly these importers and senders.
+- **§5 step 2, confirm order.** The template is now re-fetched from Meta first. Then the connection row, the test-recipient row and the P5.4 thread row are locked. The recipient checks (active, allowlisted, not suppressed, not a sourced contact) and the daily cap are read again in the transaction that commits the reservation. So a STOP or a revocation committed during the Meta round-trip is seen, and two confirmations cannot both pass the cap. The STOP writer touches the same thread row before it inserts the suppression, so the two run one after the other. A denial found after the thread was touched leaves no thread behind.
+- **§5 step 2.3, template identity.** The Meta template id and the category must also still match the preview. A recategorized template (for example UTILITY to MARKETING), or a different template with the same name, is denied with `template_changed`.
+- **§4, rate limit.** A sync is refused with 429 and `Retry-After` if this connection's catalog was fetched in the last 60 seconds. This is the "rate-limited" requirement of P5.3.2.
+- **§6, audit.** Denied and expired confirmations and cancellations are now audited as `whatsapp.test_send_denied`, `whatsapp.test_send_expired` and `whatsapp.test_send_cancelled`. Each entry has the request id, the reason, the template and the masked recipient only.
+- **§6, diagnostics.** The full view of a test send returns:
+  - its audit entries (action, time, request id);
+  - the time of the confirm-time template check;
+  - the time of the accepted call.
+
+  The wording is shown from the catalog only while the catalog row still has the previewed components digest. Otherwise it is withheld and flagged `catalog_changed_since_preview`.
+- **§7, UI.**
+  - An `indeterminate` attempt reads "unknown: possibly sent". A `reserved` one reads "in flight: outcome unknown". Neither reads "not sent".
+  - The connection status reports the deployment's `HERMECIOUS_LIVE_OUTBOUND_ENABLED` value instead of a constant.
+
+## Amendment (proposed, awaiting owner): reconciling `indeterminate` test sends
+
+Spec P5.3.3 says: "Reconcile status if webhook proves ID; otherwise operator manually investigates before any new explicit attempt." The code does not do this today:
+
+- `indeterminate` is terminal, and there is no resolve action.
+- The 0022 CHECK ties `provider_accepted` to a non-null `wamid`, so a wamid seen later cannot be attached.
+- A new preview and confirm are not blocked while an `indeterminate` row exists. Only runbook §2 step 5 asks the owner to check first.
+
+**Proposed safe default:**
+
+1. Add an owner-only, audited resolve action with two outcomes:
+   - `observed_sent`: link a wamid from an unmatched signed status for the same connection;
+   - `not_received`.
+2. Then refuse new confirms on the connection while an unresolved `indeterminate` row exists.
+
+Until the owner decides, this is a known deviation. The UI now labels such rows "possibly sent; check the test phone and the Meta dashboard before any new preview".

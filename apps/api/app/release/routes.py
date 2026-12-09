@@ -33,7 +33,8 @@ class _Body(BaseModel):
 
 
 class AttestBody(_Body):
-    kind: Literal["meta_business_verification", "pakistan_legal_review", "real_test_receipt", "operations_readiness"]
+    kind: Literal["meta_business_verification", "meta_app_permissions", "pakistan_legal_review", "real_test_receipt",
+                  "operations_readiness"]  # fmt: skip
     statement: Annotated[str, Field(min_length=20, max_length=1000)]
     evidence_ref: Annotated[str, Field(min_length=10, max_length=500)]
 
@@ -71,6 +72,8 @@ def readiness(actor: CurrentActor, db: DbSession, clock: AppClock, settings: App
         "assessment": service.assessment_view(row, now) if row else None,
         "attestations": service.attestations_view(db, org, now),
         "authorizations": [service.authorization_view(a, now) for a in service.authorizations(db, org)],
+        "pilot_capacity": pilot.capacity(db, org, now),
+        "recent_pilot_sends": [pilot.view(db, s) for s in pilot.recent(db, org)],
         "live_gate": service.live_gate(settings) or "open",
         "banner": service.BANNER, "acknowledgement": service.PILOT_ACK, "pilot_label": pilot.CONFIRM_LABEL,
     }  # fmt: skip

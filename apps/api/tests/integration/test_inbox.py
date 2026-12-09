@@ -517,3 +517,163 @@ def test_inbox_05_two_tenants_with_the_same_sender_digest_and_message_id_never_c
     (second,) = threads(theirs).json()["items"]
     assert [e["text"] for e in detail(theirs, second["id"])["entries"]] == ["from the second"]
     assert theirs.get(f"{API}/threads/{mine['id']}").status_code == 404
+
+
+# --- audit group G14 -----------------------------------------------------------------------------------------------
+
+
+def crash(*args: Any, **kwargs: Any) -> None:
+    raise RuntimeError("worker killed mid-transaction")
+
+
+def requeue(owner: tuple[TestClient, str]) -> dict[str, Any]:
+    owner_client, csrf = owner
+    found: dict[str, Any] = owner_client.post("/api/v1/integrations/whatsapp/inbox/requeue",
+                                              headers=mutation_headers(csrf)).json()  # fmt: skip
+    return found
+
+
+def test_inbox_09_a_message_projected_after_a_review_is_unread_even_if_it_arrived_first(
+    app: FastAPI, client: TestClient, org: Org, owner: tuple[TestClient, str], operator: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    inbound(client, "wamid.SYNINBOXLATEA", body="first", minutes_ago=2)  # A arrives first ...
+    real_touch = inbox.touch
+    monkeypatch.setattr(inbox, "touch", crash)
+    drain(app)  # ... and is parked as failed
+    monkeypatch.setattr(inbox, "touch", real_touch)
+    inbound(client, "wamid.SYNINBOXLATEB", body="second", minutes_ago=1)  # B arrives later and is projected
+    drain(app)
+    thread = only_thread(client)
+    assert thread["unread"] == 1
+    stale_review = {"through_seq": thread["last_inbound_seq"]}  # what the operator's page shows right now
+    url = f"{API}/threads/{thread['id']}/review"
+    assert client.post(url, json=stale_review, headers=mutation_headers(operator)).json()["changed"] is True
+    assert requeue(owner) == {"requeued": 1}
+    inbound(client, "wamid.SYNINBOXWAKE", sender=KNOWN)  # another party: wakes the runner
+    drain(app)
+    target = next(t for t in threads(client).json()["items"] if t["id"] == thread["id"])
+    assert target["unread"] == 1  # A was projected after the review: it is unread, never hidden
+    late = detail(client, thread["id"])
+    first = next(e for e in late["entries"] if e["text"] == "first")
+    second = next(e for e in late["entries"] if e["text"] == "second")
+    assert first["seq"] > late["thread"]["reviewed_through_seq"] >= second["seq"]
+    replay = client.post(url, json=stale_review, headers=mutation_headers(operator)).json()  # a page loaded earlier
+    assert replay["changed"] is False and detail(client, thread["id"])["thread"]["unread"] == 1
+
+
+class Killed(BaseException):
+    """The process dies: not an exception the processor could catch and park."""
+
+
+def test_inbox_04_a_killed_worker_mid_item_is_reclaimed_with_the_same_timeline(
+    app: FastAPI, client: TestClient, org: Org, operator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.jobs import registry, runner  # noqa: PLC0415
+
+    for n in range(3):
+        inbound(client, f"wamid.SYNINBOXKILL{n}", body=f"message {n}", minutes_ago=3 - n)
+    clock = app.state.clock
+    with db(app) as session:
+        [claimed] = runner.claim_due_jobs(session, worker_id="doomed", max_items=1, now=clock.now())
+    assert claimed.job_type == "provider_inbox.process"
+    real_touch, calls = inbox.touch, []
+
+    def dies_on_the_second_item(*args: Any, **kwargs: Any) -> None:
+        calls.append(1)
+        if len(calls) == 2:
+            raise Killed
+        real_touch(*args, **kwargs)
+
+    monkeypatch.setattr(inbox, "touch", dies_on_the_second_item)
+    with db(app) as session, pytest.raises(Killed):  # item 1 is committed; the worker dies inside item 2
+        spec = registry.resolve(claimed.job_type, 1, "test")
+        spec.handler(session, registry.JobContext(claimed.id, claimed.organization_id, 1, clock.now()),
+                     spec.payload_model.model_validate(claimed.payload))  # fmt: skip
+    monkeypatch.setattr(inbox, "touch", real_touch)
+    drain(app)  # the other queued jobs run; the dead worker's job is still leased
+    with db(app) as session:
+        assert session.scalar(text("SELECT status FROM jobs WHERE id = :i"), {"i": claimed.id}) == "running"
+    clock.advance(runner.LEASE + timedelta(seconds=1))  # the lease expires: a fresh worker reclaims the job
+    client.cookies.clear()
+    logged_in(client, "operator@r.example")
+    drain(app)
+    with db(app) as session:
+        assert session.scalar(text("SELECT status FROM jobs WHERE id = :i"), {"i": claimed.id}) == "succeeded"
+    thread = only_thread(client)
+    entries = detail(client, thread["id"])["entries"]
+    assert [e["text"] for e in entries] == ["message 0", "message 1", "message 2"]
+    assert sorted(e["seq"] for e in entries) == [1, 2, 3] and thread["unread"] == 3
+
+
+def test_inbox_04_rebuild_restores_outbound_test_sends_and_their_statuses(
+    app: FastAPI, client: TestClient, org: Org, owner: tuple[TestClient, str], flow: Flow, graph: FakeGraph
+) -> None:
+    recipient, template = flow.ready()
+    created = flow.preview(recipient, template).json()
+    assert flow.confirm(created).json()["state"] == "provider_accepted"
+    for state, minutes in (("sent", 0.4), ("delivered", 0.3)):
+        post(client, envelope(change(statuses=(status(WAMID, state, minutes),))))
+        drain(app)
+    app.state.clock.advance(timedelta(seconds=1))
+    second = flow.preview(recipient, template, ["Again"]).json()
+    graph.sends.append((200, FakeGraph.accepted("wamid.SYNTESTSEND000000009")))
+    assert flow.confirm(second).json()["state"] == "provider_accepted"
+    inbound(client, "wamid.SYNINBOX04R1", sender=TEST_DIGITS, body="Got it", minutes_ago=-0.5)
+    drain(app)
+    before = snapshot(app, versions=False)
+    (thread,) = threads(client).json()["items"]
+    timeline = detail(client, thread["id"])["entries"]
+    assert [e["type"] for e in timeline] == ["test_outbound", "test_outbound", "inbound"]
+    assert timeline[0]["delivery"]["status"] == "delivered" and len(timeline[0]["statuses"]) == 2
+    owner_client, csrf = owner
+    with db(app) as session:
+        session.execute(text("DELETE FROM conversation_owners"))
+        session.execute(text("DELETE FROM inbox_threads"))  # the projection is lost entirely
+        session.commit()
+    for _ in range(2):  # rebuild twice from the sources: the same thread and the same timeline
+        assert owner_client.post(f"{API}/rebuild", headers=mutation_headers(csrf)).status_code == 202
+        app.state.clock.advance(timedelta(seconds=1))
+        drain(app)
+        assert snapshot(app, versions=False) == before
+    (rebuilt,) = threads(client).json()["items"]
+    assert detail(client, rebuilt["id"])["entries"] == timeline
+
+
+def test_inbox_07_crafted_cursors_are_rejected_not_crashed(
+    app: FastAPI, client: TestClient, org: Org, operator: str
+) -> None:
+    inbound(client, "wamid.SYNINBOXCUR1")
+    drain(app)
+    thread = only_thread(client)
+    crafted = [
+        ["2026-01-01T00:00:00+00:00", 5],
+        ["2026-01-01T00:00:00+00:00", None],
+        [5, "x"],
+        ["2026-01-01T00:00:00+00:00", "00000000-0000-0000-0000-000000000000", "extra"],
+        {"at": "2026-01-01T00:00:00+00:00"},
+        "2026-01-01T00:00:00+00:00",
+        None,
+    ]
+    for value in crafted:
+        cursor = base64.urlsafe_b64encode(json.dumps(value).encode()).decode()
+        assert threads(client, cursor=cursor).status_code == 422, value
+        assert client.get(f"{API}/threads/{thread['id']}", params={"before": cursor}).status_code == 422, value
+    not_utf8 = base64.urlsafe_b64encode(b"\xff\xfe[").decode()
+    assert threads(client, cursor=not_utf8).status_code == 422
+
+
+def test_inbox_05_a_review_can_never_name_a_user_of_another_organization(
+    app: FastAPI, client: TestClient, org: Org
+) -> None:
+    from sqlalchemy.exc import IntegrityError  # noqa: PLC0415
+
+    inbound(client, "wamid.SYNINBOXORG1")
+    drain(app)
+    other = Org(app, "Other Org", prefix="s")
+    with db(app) as session, pytest.raises(IntegrityError):
+        session.execute(text("UPDATE inbox_threads SET reviewed_by = :u"), {"u": other.owner})
+        session.commit()
+    with db(app) as session:  # a user of the same organization is accepted
+        session.execute(text("UPDATE inbox_threads SET reviewed_by = :u"), {"u": org.owner})
+        session.commit()

@@ -35,6 +35,7 @@ from app.persistence.base import Base
 ASSESSMENT_STATUSES = ("no_go", "blocked_external", "ready_for_operator_review")
 ATTESTATION_KINDS = (
     "meta_business_verification",
+    "meta_app_permissions",
     "pakistan_legal_review",
     "real_test_receipt",
     "operations_readiness",

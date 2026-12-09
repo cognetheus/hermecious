@@ -29,7 +29,7 @@ P5.2 (ADR-027) deliberately kept **no inbound text**, under Batch 08 §4: "encry
   - `inbox.rebuild` (owner-triggered job, recomputed from the immutable source tables).
 
   All of them use `greatest(...)`, so redelivery, racing workers and repeated rebuilds converge, and a rebuild with no change bumps no version.
-- **Unread:** count of inbound with `arrival_seq > reviewed_through_seq`. It is never a counter, so redelivery cannot double it, and a backdated message arriving after a review stays unread.
+- **Unread:** count of inbound with `arrival_seq > reviewed_through_seq`. It is never a counter, so redelivery cannot double it, and a backdated message arriving after a review stays unread. (Superseded by the 2026-12-09 amendment below: the comparison now uses projection order.)
 - **Timeline entries:**
   - inbound (provenance `verified_inbound`);
   - P5.3 test sends (provenance `provider_test`);
@@ -66,3 +66,15 @@ Numbers are shown masked. A raw number never leaves the server. Nothing is creat
 - **Rollback:** unset the key, and text stops being stored from that point. Migration 0023 drops only the derived thread table.
 - **Old messages:** text received before a key existed can never be recovered.
 - **Key rotation:** a rotated-out key makes old text unreadable, which is shown as such. Contact-key rotation would split one sender's threads by key id; that is accepted until a re-keying job exists.
+
+## Amendment (2026-12-09, audit group G14): factual corrections to match the code
+
+This amendment does not change the status line above.
+
+- **§2, unread order (migration 0043).** Unread and review state now compare against **projection order**, not P5.2 arrival order. The problem it fixes: a message could be parked and re-queued, or held by a killed worker, while a later one was processed and reviewed. That message was then projected with an arrival number at or below the review marker, so it was silently "reviewed".
+  - Each inbound message gets the next position of its thread (`inbox_positions`) under the thread row lock, in the processor's transaction.
+  - `last_inbound_seq`, `reviewed_through_seq` and an entry's `seq` are positions.
+  - A review sent from a page loaded before a late message was projected cannot cover that message.
+  - Positions are kept when threads are deleted, so `inbox.rebuild` restores the same values. A message without a position, which is never committed by the processor, is positioned by the rebuild in arrival order.
+  - The migration numbers existing messages per party in arrival order and maps each existing review marker onto that numbering.
+- **§2, foreign keys.** `inbox_threads.reviewed_by` now references `users(organization_id, id)` through `fk_inbox_threads_org_reviewer`. Before this, it was a plain `users.id` key that could name a user of another organization.

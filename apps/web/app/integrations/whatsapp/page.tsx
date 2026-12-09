@@ -34,8 +34,9 @@ export default async function WhatsAppIntegrationPage() {
       </p>
       <h1>WhatsApp test connection</h1>
       <p role="note">
-        Production outreach is off ({status.production_outreach}). This page can only send one approved template to a
-        number the owner registered for testing.
+        {status.live_outbound_enabled ? "Production outreach is enabled by the deployment" : "Production outreach is off"}{" "}
+        ({status.production_outreach}). This page can only send one approved template to a number the owner registered
+        for testing.
       </p>
       <section aria-labelledby="connection">
         <h2 id="connection">Connection</h2>
@@ -119,12 +120,25 @@ export default async function WhatsAppIntegrationPage() {
             {sends.items.map((s) => (
               <li key={s.id}>
                 <p>
-                  {karachiTime(s.created_at)} · {s.state.replaceAll("_", " ")} · delivery: {deliveryLabel(s.delivery)}
+                  {karachiTime(s.created_at)} · {s.state.replaceAll("_", " ")} · delivery: {deliveryLabel(s.delivery, s.state)}
                   {s.template ? ` · ${s.template.name} (${s.template.language}, ${s.template.category}) to ${s.recipient}` : ""}
                   {s.denial_reason ? ` · denied: ${s.denial_reason}` : ""}
                   {s.error_class ? ` · error: ${s.error_class}` : ""}
                   {s.provider_message_id ? ` · Meta message ID ${s.provider_message_id}` : ""}
+                  {s.template_checked_at ? ` · template checked with Meta at ${karachiTime(s.template_checked_at)}` : ""}
+                  {s.accepted_at ? ` · accepted by Meta at ${karachiTime(s.accepted_at)}` : ""}
+                  {s.catalog_changed_since_preview ? " · the template changed in the catalog since this preview" : ""}
                 </p>
+                {s.audit && s.audit.length > 0 ? (
+                  <ul aria-label="Audit trail">
+                    {s.audit.map((a) => (
+                      <li key={`${a.action}-${a.recorded_at}`}>
+                        {a.action} at {karachiTime(a.recorded_at)}
+                        {a.request_id ? ` (trace ${a.request_id})` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
                 {s.timeline && s.timeline.length > 0 ? (
                   <ul aria-label="Webhook statuses">
                     {s.timeline.map((t) => (
