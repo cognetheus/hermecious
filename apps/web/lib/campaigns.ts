@@ -85,6 +85,21 @@ export function targetFromForm(form: FormData): { rules: TargetRules; budgets: B
   };
 }
 
+/**
+ * The PATCH body for the edit form. It starts from the rules the form was rendered from, so fields the form does not
+ * show (exclude_account_ids) are kept, never cleared by a save. expected_revision is the revision the form was
+ * rendered from, so a concurrent change gives 409 (reload) instead of being overwritten.
+ */
+export function editFromForm(form: FormData, loaded: { rules: TargetRules; revision: number }) {
+  const target = targetFromForm(form);
+  return {
+    expected_revision: loaded.revision,
+    rules: { ...loaded.rules, ...target.rules },
+    budgets: target.budgets,
+    repin_offer: form.get("repin_offer") === "on",
+  };
+}
+
 /** One plain-text line per audit entry (React escapes it; nothing is rendered as markup). */
 export function auditSummary(entry: AuditEntry): string {
   const parts: string[] = [];

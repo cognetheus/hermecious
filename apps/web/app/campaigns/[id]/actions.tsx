@@ -3,7 +3,7 @@
 import { useRouter } from "next/navigation";
 import { type FormEvent, useMemo, useState } from "react";
 
-import { type Budgets, type PreviewItem, targetFromForm, type TargetRules } from "../../../lib/campaigns";
+import { type Budgets, editFromForm, type PreviewItem, type TargetRules } from "../../../lib/campaigns";
 import { newKey } from "../../../lib/discovery";
 import { errorMessage, postJson } from "../../../lib/mutate";
 import TargetFields from "../target-fields";
@@ -106,25 +106,24 @@ export function Lifecycle({ campaignId, status, mode }: { campaignId: string; st
   );
 }
 
-export function EditCampaign({ campaignId, rules, budgets }: { campaignId: string; rules: TargetRules; budgets: Budgets }) {
+export function EditCampaign({ campaignId, revision, rules, budgets }: { campaignId: string; revision: number; rules: TargetRules; budgets: Budgets }) {
   const { message, pending, run } = useRun();
+  const excluded = rules.exclude_account_ids?.length ?? 0;
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    await run(async () => {
-      // The edit applies to the campaign revision current now; a concurrent change gives 409 (reload).
-      const current = await fetch(`/api/v1/campaigns/${campaignId}`, { cache: "no-store" });
-      const { revision } = (await current.json()) as { revision: number };
-      return postJson(
-        `/api/v1/campaigns/${campaignId}`,
-        { expected_revision: revision, ...targetFromForm(form), repin_offer: form.get("repin_offer") === "on" },
-        "PATCH",
-      );
-    }, "Campaign updated (approved members whose rules or offer changed are now stale)");
+    // The edit applies to the revision this form was rendered from: if someone changed the campaign since, the API
+    // refuses (409) and the operator reloads instead of overwriting their change. Rules the form does not show
+    // (accounts excluded by id) are carried over unchanged.
+    await run(
+      () => postJson(`/api/v1/campaigns/${campaignId}`, editFromForm(form, { rules, revision }), "PATCH"),
+      "Campaign updated (approved members whose rules or offer changed are now stale)",
+    );
   }
   return (
     <form onSubmit={submit} aria-label="Edit targeting">
       <TargetFields prefix="edit-" rules={rules} budgets={budgets} />
+      {excluded ? <p>{excluded} school account(s) excluded by id stay excluded; saving keeps them.</p> : null}
       <p>
         <input id="edit-repin" name="repin_offer" type="checkbox" />{" "}
         <label htmlFor="edit-repin">Re-pin the offer&apos;s current published revision</label>

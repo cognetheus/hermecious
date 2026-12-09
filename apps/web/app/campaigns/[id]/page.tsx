@@ -54,7 +54,7 @@ export default async function CampaignPage({
       {canEdit && campaign.status !== "cancelled" ? (
         <details>
           <summary>Edit targeting, budgets or offer revision</summary>
-          <EditCampaign campaignId={campaign.id} rules={campaign.rules} budgets={campaign.budgets} />
+          <EditCampaign campaignId={campaign.id} revision={campaign.revision} rules={campaign.rules} budgets={campaign.budgets} />
         </details>
       ) : null}
       <h2>Candidate preview</h2>
