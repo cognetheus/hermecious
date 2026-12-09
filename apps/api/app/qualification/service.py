@@ -146,7 +146,7 @@ def override(
         raise InvalidRequest("an override must change the decision or a dimension")
     now = clock.now()
     facts, _ = signal_service.evidence(db, org, account_id, now)
-    hard = [f for f in facts if f.claim_type == "hard_disqualifier" and signal_rubric.eligibility(f, now) == "usable"]
+    hard = rubric.binding_hard_disqualifiers(facts, now)  # withdrawn rights or a held link never lift it
     if hard and changes.get("decision", latest.decision) != "exclude":
         raise Conflict("a cited hard disqualifier is recorded; this account must stay excluded")
     if changes.get("delivery_fit") == "strong" and latest.offer_revision_id is None:

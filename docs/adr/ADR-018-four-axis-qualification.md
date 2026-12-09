@@ -87,6 +87,10 @@ There is no percentage and no composite. `channel_eligibility` is always `not_ev
 
 **Effect:** a new revision that keeps the machine explanation and machine values, with an `account.assessment_overridden` audit holding before and after values.
 
+## Amendment (proposed, awaiting owner): withdrawn rights never lift an exclusion
+
+The 2026-12 audit (G09) added two P3.2 eligibility states, `revoked` (the source's rights were withdrawn or narrowed) and `held` (the fact cites a listing whose campus link is in P2.3 `reallocation_review`); see the ADR-017 amendment. Read literally, "current, auditable" would let either state turn an `exclude` into `investigate` and let an override reach `contact_now`. Code keeps the fail-closed reading instead: a `hard_disqualifier` that would be usable but for `revoked` or `held` still forces `exclude`, and overrides to any other decision are refused with 409. The machine reason says the disqualifier is kept although its rights were withdrawn or its link is under review. Stale, unauditable, unverified, disputed or rejected disqualifiers bind no more than before. The same reading applies to a `review_deferral` still in force: withdrawn rights or a held link do not lift `nurture`.
+
 ## Consequences
 
 Accuracy is an **unmeasured hypothesis** until P3.4's evaluation. The synthetic fixtures prove only the rules.

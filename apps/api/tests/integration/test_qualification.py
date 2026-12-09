@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
-from app.accounts.models import ActionAudit, Vertical
+from app.accounts import policy
+from app.accounts.models import ActionAudit, StorageClass, Vertical
 from app.core.clock import FixedClock
 from app.offers import schemas
 from app.offers import service as offer_service
@@ -179,6 +180,28 @@ def test_qualify_04_05_exclude_and_nurture_need_documented_evidence(
     assert excluded["decision"] == "exclude"
     assert [r.decision for r in rows(app, account)] == ["investigate", "investigate", "nurture", "exclude"]
     assert guessed
+
+
+def test_qualify_04_withdrawn_source_rights_keep_a_hard_disqualifier_binding(
+    app: FastAPI, client: TestClient, org: Org, operator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = contact_ready(app, client, org, operator)
+    offer = publish_offer(app, org)
+    hard = _manual_fact(app, org, account, "hard_disqualifier", {"reason": "declined_vendor_contact"})
+    excluded = assess(client, operator, account, offer).json()
+    assert excluded["decision"] == "exclude"
+    # The allowlist narrows: first-party websites may now keep listing metadata only, so the derived disqualifier
+    # is `revoked`. That must not lift the exclusion or let a reviewer move the account to contact_now.
+    narrowed = policy.ProviderPolicy(frozenset({StorageClass.METADATA_ONLY}), allow_http=True)
+    monkeypatch.setitem(policy.PROVIDERS, "first_party_website", narrowed)
+    still = assess(client, operator, account, offer).json()
+    assert still["revision"] == excluded["revision"] + 1  # the rights change is a new input
+    assert still["decision"] == "exclude" and "keeps this account excluded" in still["decision_text"]
+    refused = override(client, operator, account, still, decision="contact_now")
+    assert refused.status_code == 409 and "must stay excluded" in refused.text
+    latest = rows(app, account)[-2:]
+    assert [r.decision for r in latest] == ["exclude", "exclude"]
+    assert latest[-1].explanation_json["decision_fact_ids"] == [str(hard)]
 
 
 # --- QUALIFY-06 ------------------------------------------------------------------------------------------------
